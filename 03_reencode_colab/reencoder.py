@@ -1,0 +1,1221 @@
+"""Orquestrador do Módulo 03: descriptografa .tar.gpg, reencoda com checkpoint criptografado e reempacota."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import IO, Any, Callable
+
+from encoder import (
+    AbAv1SearchResult,
+    EncodeConfig,
+    EpisodeReport,
+    processar_episodio,
+    run_ab_av1_crf_search,
+)
+from media_probe import MediaInfo, is_video_file, probe_media
+
+CHUNK_SIZE = 1024 * 1024  # 1 MiB
+STAGING_DIR_NAME = ".em_andamento"
+ENCRYPTION_ALGORITHM = "GPG-AES256-SYMMETRIC-UNCOMPRESSED"
+META_SCHEMA_VERSION = 1
+
+
+class TarStatus(str, Enum):
+    REENCODADO = "reencodado"
+    NAO_COMPENSOU = "nao_compensou"
+    PULADO = "pulado"
+    SIMULADO = "simulado"
+    ERRO = "erro"
+
+
+@dataclass
+class TarResult:
+    nome_base: str
+    arquivo_origem: Path
+    status: TarStatus
+    tar_original_bytes: int = 0
+    tar_reencodado_bytes: int | None = None
+    ganho_tar_bytes: int = 0
+    ganho_tar_percent: float = 0.0
+    arquivo_saida_gpg: Path | None = None
+    arquivo_relatorio: Path | None = None
+    motivo: str = ""
+    avisos: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ReencodeBatchSummary:
+    resultados: list[TarResult] = field(default_factory=list)
+    relatorio_md: Path | None = None
+    relatorio_json: Path | None = None
+
+    @property
+    def reencodados(self) -> list[TarResult]:
+        return [r for r in self.resultados if r.status == TarStatus.REENCODADO]
+
+    @property
+    def nao_compensaram(self) -> list[TarResult]:
+        return [r for r in self.resultados if r.status == TarStatus.NAO_COMPENSOU]
+
+    @property
+    def pulados(self) -> list[TarResult]:
+        return [r for r in self.resultados if r.status == TarStatus.PULADO]
+
+    @property
+    def simulados(self) -> list[TarResult]:
+        return [r for r in self.resultados if r.status == TarStatus.SIMULADO]
+
+    @property
+    def erros(self) -> list[TarResult]:
+        return [r for r in self.resultados if r.status == TarStatus.ERRO]
+
+    @property
+    def teve_erros(self) -> bool:
+        return len(self.erros) > 0
+
+
+def format_bytes(num_bytes: int) -> str:
+    sign = "-" if num_bytes < 0 else ""
+    value = float(abs(num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{sign}{value:.2f} {unit}" if unit != "B" else f"{sign}{int(value)} B"
+        value /= 1024.0
+    return f"{sign}{abs(num_bytes)} B"
+
+
+def verificar_dependencias_reencode(*, exigir_ab_av1: bool = True) -> None:
+    """Verifica se tar, gpg, ffmpeg, ffprobe (e ab-av1) estão disponíveis no PATH."""
+    obrigatorios = ["tar", "gpg", "ffmpeg", "ffprobe"]
+    if exigir_ab_av1:
+        obrigatorios.append("ab-av1")
+    faltando = [cmd for cmd in obrigatorios if shutil.which(cmd) is None]
+    if faltando:
+        raise RuntimeError(
+            f"Dependência(s) externa(s) não encontrada(s) no PATH: {', '.join(faltando)}."
+        )
+
+
+def _atomic_write_json(target_path: Path, data: dict[str, Any]) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(target_path: Path, content: str) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _drain_stream(stream: IO[bytes] | None, target: list[bytes]) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            data = stream.read(8192)
+            if not data:
+                break
+            target.append(data)
+    finally:
+        stream.close()
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def descriptografar_e_extrair_tar(
+    gpg_tar_path: Path,
+    destino_dir: Path,
+    passphrase: str,
+) -> None:
+    """Descriptografa .tar.gpg e extrai em streaming direto para destino_dir."""
+    destino_dir.mkdir(parents=True, exist_ok=True)
+    r_fd, w_fd = os.pipe()
+    gpg_proc: subprocess.Popen[bytes] | None = None
+    tar_proc: subprocess.Popen[bytes] | None = None
+    gpg_err_chunks: list[bytes] = []
+    tar_err_chunks: list[bytes] = []
+
+    try:
+        gpg_cmd = [
+            "gpg",
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--no-symkey-cache",
+            "--passphrase-fd",
+            str(r_fd),
+            "--decrypt",
+            str(gpg_tar_path),
+        ]
+        tar_cmd = ["tar", "-xf", "-", "-C", str(destino_dir)]
+
+        gpg_proc = subprocess.Popen(
+            gpg_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(r_fd,),
+        )
+        tar_proc = subprocess.Popen(
+            tar_cmd,
+            stdin=gpg_proc.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if gpg_proc.stdout is not None:
+            gpg_proc.stdout.close()
+        os.close(r_fd)
+        r_fd = -1
+
+        try:
+            with os.fdopen(w_fd, "wb") as pass_writer:
+                w_fd = -1
+                pass_writer.write(passphrase.encode("utf-8") + b"\n")
+                pass_writer.flush()
+        except BrokenPipeError:
+            pass
+
+        t_gpg = threading.Thread(target=_drain_stream, args=(gpg_proc.stderr, gpg_err_chunks), daemon=True)
+        t_tar = threading.Thread(target=_drain_stream, args=(tar_proc.stderr, tar_err_chunks), daemon=True)
+        t_gpg.start()
+        t_tar.start()
+
+        if tar_proc.stdout is not None:
+            tar_proc.stdout.read()
+            tar_proc.stdout.close()
+
+        tar_rc = tar_proc.wait()
+        gpg_rc = gpg_proc.wait()
+        t_gpg.join(timeout=5)
+        t_tar.join(timeout=5)
+
+        if gpg_rc != 0:
+            err = b"".join(gpg_err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"gpg --decrypt falhou em '{gpg_tar_path.name}' (código {gpg_rc}): {err}")
+        if tar_rc != 0:
+            err = b"".join(tar_err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"tar -xf falhou em '{gpg_tar_path.name}' (código {tar_rc}): {err}")
+
+    except BaseException:
+        for proc in (tar_proc, gpg_proc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        raise
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
+
+
+def empacotar_e_criptografar_pasta(
+    pasta_origem: Path,
+    destino_gpg: Path,
+    passphrase: str,
+) -> tuple[int, str, str]:
+    """Empacota pasta_origem em .tar puro | gpg AES-256 (-z 0) atomicamente.
+
+    Retorna (tamanho_criptografado_bytes, sha256_hex, md5_hex).
+    """
+    destino_gpg.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = destino_gpg.parent / STAGING_DIR_NAME
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    tmp_gpg = staging_dir / f"{destino_gpg.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+
+    r_fd, w_fd = os.pipe()
+    tar_proc: subprocess.Popen[bytes] | None = None
+    gpg_proc: subprocess.Popen[bytes] | None = None
+    tar_err_chunks: list[bytes] = []
+    gpg_err_chunks: list[bytes] = []
+
+    sha256 = hashlib.sha256()
+    md5 = hashlib.md5()
+    tamanho = 0
+
+    try:
+        tar_cmd = ["tar", "-C", str(pasta_origem.parent), "-cf", "-", pasta_origem.name]
+        gpg_cmd = [
+            "gpg",
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--no-symkey-cache",
+            "--symmetric",
+            "--cipher-algo",
+            "AES256",
+            "-z",
+            "0",
+            "--passphrase-fd",
+            str(r_fd),
+            "--output",
+            "-",
+        ]
+
+        tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        gpg_proc = subprocess.Popen(
+            gpg_cmd,
+            stdin=tar_proc.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(r_fd,),
+        )
+        if tar_proc.stdout is not None:
+            tar_proc.stdout.close()
+        os.close(r_fd)
+        r_fd = -1
+
+        try:
+            with os.fdopen(w_fd, "wb") as pass_writer:
+                w_fd = -1
+                pass_writer.write(passphrase.encode("utf-8") + b"\n")
+                pass_writer.flush()
+        except BrokenPipeError:
+            pass
+
+        t_tar = threading.Thread(target=_drain_stream, args=(tar_proc.stderr, tar_err_chunks), daemon=True)
+        t_gpg = threading.Thread(target=_drain_stream, args=(gpg_proc.stderr, gpg_err_chunks), daemon=True)
+        t_tar.start()
+        t_gpg.start()
+
+        assert gpg_proc.stdout is not None
+        with open(tmp_gpg, "wb") as out_handle:
+            while True:
+                chunk = gpg_proc.stdout.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                sha256.update(chunk)
+                md5.update(chunk)
+                out_handle.write(chunk)
+                tamanho += len(chunk)
+            out_handle.flush()
+            os.fsync(out_handle.fileno())
+        gpg_proc.stdout.close()
+
+        gpg_rc = gpg_proc.wait()
+        tar_rc = tar_proc.wait()
+        t_tar.join(timeout=5)
+        t_gpg.join(timeout=5)
+
+        if tar_rc != 0:
+            err = b"".join(tar_err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"tar falhou ao empacotar '{pasta_origem.name}' (código {tar_rc}): {err}")
+        if gpg_rc != 0:
+            err = b"".join(gpg_err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"gpg falhou ao criptografar '{destino_gpg.name}' (código {gpg_rc}): {err}")
+        if tamanho == 0:
+            raise RuntimeError(f"Arquivo criptografado '{destino_gpg.name}' ficou vazio.")
+
+        os.replace(tmp_gpg, destino_gpg)
+        return tamanho, sha256.hexdigest(), md5.hexdigest()
+
+    except BaseException:
+        for proc in (gpg_proc, tar_proc):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        tmp_gpg.unlink(missing_ok=True)
+        raise
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
+        try:
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+        except OSError:
+            pass
+
+
+def criptografar_arquivo_para_checkpoint(
+    origem_file: Path,
+    destino_gpg: Path,
+    passphrase: str,
+) -> tuple[int, str]:
+    """Criptografa um episódio individual com GPG AES-256 (-z 0) para checkpoint no Drive."""
+    destino_gpg.parent.mkdir(parents=True, exist_ok=True)
+    tmp_gpg = destino_gpg.parent / f".{destino_gpg.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+
+    r_fd, w_fd = os.pipe()
+    gpg_proc: subprocess.Popen[bytes] | None = None
+    gpg_err_chunks: list[bytes] = []
+    sha256 = hashlib.sha256()
+    tamanho = 0
+
+    try:
+        gpg_cmd = [
+            "gpg",
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--no-symkey-cache",
+            "--symmetric",
+            "--cipher-algo",
+            "AES256",
+            "-z",
+            "0",
+            "--passphrase-fd",
+            str(r_fd),
+            "--output",
+            "-",
+            str(origem_file),
+        ]
+        gpg_proc = subprocess.Popen(
+            gpg_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(r_fd,),
+        )
+        os.close(r_fd)
+        r_fd = -1
+
+        try:
+            with os.fdopen(w_fd, "wb") as pass_writer:
+                w_fd = -1
+                pass_writer.write(passphrase.encode("utf-8") + b"\n")
+                pass_writer.flush()
+        except BrokenPipeError:
+            pass
+
+        t_gpg = threading.Thread(target=_drain_stream, args=(gpg_proc.stderr, gpg_err_chunks), daemon=True)
+        t_gpg.start()
+
+        assert gpg_proc.stdout is not None
+        with open(tmp_gpg, "wb") as out_handle:
+            while True:
+                chunk = gpg_proc.stdout.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                sha256.update(chunk)
+                out_handle.write(chunk)
+                tamanho += len(chunk)
+            out_handle.flush()
+            os.fsync(out_handle.fileno())
+        gpg_proc.stdout.close()
+
+        gpg_rc = gpg_proc.wait()
+        t_gpg.join(timeout=5)
+        if gpg_rc != 0:
+            err = b"".join(gpg_err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"gpg falhou ao salvar checkpoint '{destino_gpg.name}': {err}")
+        if tamanho == 0:
+            raise RuntimeError(f"Checkpoint criptografado vazio: '{destino_gpg.name}'.")
+
+        os.replace(tmp_gpg, destino_gpg)
+        return tamanho, sha256.hexdigest()
+
+    except BaseException:
+        if gpg_proc is not None and gpg_proc.poll() is None:
+            gpg_proc.kill()
+            gpg_proc.wait()
+        tmp_gpg.unlink(missing_ok=True)
+        raise
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
+
+
+def descriptografar_arquivo_de_checkpoint(
+    origem_gpg: Path,
+    destino_file: Path,
+    passphrase: str,
+    *,
+    expected_sha256: str | None = None,
+) -> None:
+    """Valida SHA-256 (se informado) e descriptografa um episódio do checkpoint para disco local."""
+    if expected_sha256 is not None:
+        atual = _sha256_file(origem_gpg)
+        if atual != expected_sha256:
+            raise RuntimeError(
+                f"Checkpoint corrompido em '{origem_gpg.name}': "
+                f"SHA-256 esperado={expected_sha256}, atual={atual}."
+            )
+
+    destino_file.parent.mkdir(parents=True, exist_ok=True)
+    r_fd, w_fd = os.pipe()
+    gpg_proc: subprocess.Popen[bytes] | None = None
+    gpg_err_chunks: list[bytes] = []
+
+    try:
+        gpg_cmd = [
+            "gpg",
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--no-symkey-cache",
+            "--passphrase-fd",
+            str(r_fd),
+            "--decrypt",
+            str(origem_gpg),
+        ]
+        gpg_proc = subprocess.Popen(
+            gpg_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            pass_fds=(r_fd,),
+        )
+        os.close(r_fd)
+        r_fd = -1
+
+        try:
+            with os.fdopen(w_fd, "wb") as pass_writer:
+                w_fd = -1
+                pass_writer.write(passphrase.encode("utf-8") + b"\n")
+                pass_writer.flush()
+        except BrokenPipeError:
+            pass
+
+        t_gpg = threading.Thread(target=_drain_stream, args=(gpg_proc.stderr, gpg_err_chunks), daemon=True)
+        t_gpg.start()
+
+        assert gpg_proc.stdout is not None
+        with open(destino_file, "wb") as out_handle:
+            while True:
+                chunk = gpg_proc.stdout.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                out_handle.write(chunk)
+        gpg_proc.stdout.close()
+
+        gpg_rc = gpg_proc.wait()
+        t_gpg.join(timeout=5)
+        if gpg_rc != 0:
+            destino_file.unlink(missing_ok=True)
+            err = b"".join(gpg_err_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"gpg --decrypt falhou no checkpoint '{origem_gpg.name}': {err}")
+
+    except BaseException:
+        if gpg_proc is not None and gpg_proc.poll() is None:
+            gpg_proc.kill()
+            gpg_proc.wait()
+        destino_file.unlink(missing_ok=True)
+        raise
+    finally:
+        if r_fd >= 0:
+            os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
+
+
+def _identificar_pasta_raiz_extraida(extracao_dir: Path, fallback_name: str) -> Path:
+    entries = [p for p in extracao_dir.iterdir() if not p.name.startswith(".")]
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0]
+    # Caso o .tar contenha arquivos soltos na raiz, embrulha numa subpasta limpa.
+    embrulho = extracao_dir / fallback_name
+    embrulho.mkdir(exist_ok=True)
+    for item in entries:
+        if item != embrulho:
+            shutil.move(str(item), str(embrulho / item.name))
+    return embrulho
+
+
+def _checkpoint_key(rel_path: Path) -> str:
+    return hashlib.sha256(str(rel_path).encode("utf-8")).hexdigest()[:16]
+
+
+def _carregar_checkpoint_episodio(
+    checkpoint_dir: Path,
+    rel_origem: Path,
+) -> tuple[Path, dict[str, Any]] | None:
+    key = _checkpoint_key(rel_origem)
+    meta_path = checkpoint_dir / f"{key}.ep.json"
+    bin_path = checkpoint_dir / f"{key}.bin.gpg"
+    if not meta_path.is_file() or not bin_path.is_file():
+        return None
+    try:
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        expected_sha = payload.get("checkpoint_sha256")
+        if not isinstance(expected_sha, str) or _sha256_file(bin_path) != expected_sha:
+            return None
+        return bin_path, payload
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
+    """Gera/atualiza relatorio_reencode.json e relatorio_reencode.md com todos os tars em dir_saida."""
+    dir_saida.mkdir(parents=True, exist_ok=True)
+    registros: list[dict[str, Any]] = []
+
+    for meta_path in sorted(dir_saida.glob("*.meta.json"), key=lambda p: p.name.lower()):
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        rel = data.get("relatorio_reencode")
+        if not isinstance(rel, dict):
+            continue
+        registros.append(
+            {
+                "nome": meta_path.name[: -len(".meta.json")],
+                "status": "reencodado",
+                "tar_original_bytes": int(rel.get("tar_original_bytes", 0)),
+                "tar_reencodado_bytes": int(rel.get("tar_reencodado_bytes", 0)),
+                "ganho_tar_bytes": int(rel.get("ganho_tar_bytes", 0)),
+                "ganho_tar_percent": float(rel.get("ganho_tar_percent", 0.0)),
+                "resumo_episodios": rel.get("resumo_episodios") or {},
+                "avisos_nao_compensou": rel.get("avisos_nao_compensou") or [],
+                "atualizado_em": data.get("criado_em"),
+            }
+        )
+
+    for nc_path in sorted(dir_saida.glob("*.nao_compensou.json"), key=lambda p: p.name.lower()):
+        try:
+            data = json.loads(nc_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        registros.append(
+            {
+                "nome": nc_path.name[: -len(".nao_compensou.json")],
+                "status": "nao_compensou",
+                "tar_original_bytes": int(data.get("tar_original_bytes", 0)),
+                "tar_reencodado_bytes": None,
+                "ganho_tar_bytes": 0,
+                "ganho_tar_percent": 0.0,
+                "motivo": data.get("motivo_nao_compensou") or "",
+                "resumo_episodios": data.get("resumo_episodios") or {},
+                "avisos_nao_compensou": data.get("avisos_nao_compensou") or [],
+                "atualizado_em": data.get("avaliado_em"),
+            }
+        )
+
+    registros.sort(key=lambda r: r["nome"].lower())
+
+    total_orig_reenc = sum(r["tar_original_bytes"] for r in registros if r["status"] == "reencodado")
+    total_final_reenc = sum(r["tar_reencodado_bytes"] or 0 for r in registros if r["status"] == "reencodado")
+    total_ganho = total_orig_reenc - total_final_reenc
+    total_ganho_pct = round((total_ganho / total_orig_reenc) * 100.0, 2) if total_orig_reenc > 0 else 0.0
+
+    consolidado = {
+        "atualizado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "totais": {
+            "tars_reencodados": sum(1 for r in registros if r["status"] == "reencodado"),
+            "tars_nao_compensaram": sum(1 for r in registros if r["status"] == "nao_compensou"),
+            "original_reencodados_bytes": total_orig_reenc,
+            "final_reencodados_bytes": total_final_reenc,
+            "ganho_total_bytes": total_ganho,
+            "ganho_total_percent": total_ganho_pct,
+        },
+        "tars": registros,
+    }
+
+    json_path = dir_saida / "relatorio_reencode.json"
+    md_path = dir_saida / "relatorio_reencode.md"
+    _atomic_write_json(json_path, consolidado)
+
+    linhas = [
+        "# Relatório Consolidado de Reencode (AV1 + Opus)",
+        "",
+        f"- **Atualizado em**: {consolidado['atualizado_em']}",
+        f"- **Tars reencodados**: {consolidado['totais']['tars_reencodados']}",
+        f"- **Tars que não compensaram**: {consolidado['totais']['tars_nao_compensaram']}",
+        f"- **Economia total (tars reencodados)**: **{format_bytes(total_ganho)} ({total_ganho_pct:.2f}%)** "
+        f"({format_bytes(total_orig_reenc)} -> {format_bytes(total_final_reenc)})",
+        "",
+        "## Ganho por `.tar`",
+        "",
+        "| Anime (.tar) | Status | Original | Reencodado | Ganho | % Ganho | Episódios (AV1 / Copiados) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for reg in registros:
+        res_ep = reg.get("resumo_episodios") or {}
+        ep_txt = f"{res_ep.get('video_av1', 0)} AV1 / {res_ep.get('video_copiado_ou_mantido', 0)} mantidos"
+        reenc_str = (
+            format_bytes(reg["tar_reencodado_bytes"])
+            if reg["tar_reencodado_bytes"] is not None
+            else "—"
+        )
+        ganho_str = format_bytes(reg["ganho_tar_bytes"]) if reg["status"] == "reencodado" else "—"
+        pct_str = f"{reg['ganho_tar_percent']:.2f}%" if reg["status"] == "reencodado" else "—"
+        linhas.append(
+            f"| {reg['nome']} | `{reg['status']}` | {format_bytes(reg['tar_original_bytes'])} | "
+            f"{reenc_str} | {ganho_str} | {pct_str} | {ep_txt} |"
+        )
+
+    linhas.extend(["", "## Avisos — Itens que Não Compensaram Reencodar e Motivos", ""])
+    tem_aviso = False
+    for reg in registros:
+        motivo_tar = reg.get("motivo")
+        avisos_reg = reg.get("avisos_nao_compensou") or []
+        if motivo_tar or avisos_reg:
+            tem_aviso = True
+            linhas.append(f"### {reg['nome']} (`{reg['status']}`)")
+            if motivo_tar:
+                linhas.append(f"- **Motivo no `.tar`**: {motivo_tar}")
+            for av in avisos_reg:
+                linhas.append(f"- {av}")
+            linhas.append("")
+    if not tem_aviso:
+        linhas.append("Nenhum aviso registrado — todos os episódios e `.tar` compensaram reencodar.")
+        linhas.append("")
+
+    _atomic_write_text(md_path, "\n".join(linhas))
+    return json_path, md_path
+
+
+def processar_tar_anime(
+    tar_gpg_path: Path,
+    dir_saida: Path,
+    dir_checkpoint: Path,
+    dir_trabalho: Path,
+    passphrase: str,
+    config: EncodeConfig,
+    *,
+    force: bool = False,
+    logger: logging.Logger | None = None,
+    ab_av1_runner: Callable[[Path, EncodeConfig, Path], AbAv1SearchResult] = run_ab_av1_crf_search,
+    ffmpeg_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    probe_fn: Callable[[Path], MediaInfo] = probe_media,
+) -> TarResult:
+    """Executa todo o ciclo de um .tar.gpg: extrair -> reencodar c/ checkpoint -> reempacotar."""
+    log = logger or logging.getLogger("reencoding_animes.reencoder")
+    nome_base = tar_gpg_path.name[: -len(".tar.gpg")]
+    tar_orig_bytes = tar_gpg_path.stat().st_size
+
+    destino_gpg = dir_saida / f"{nome_base}.tar.gpg"
+    destino_meta = dir_saida / f"{nome_base}.meta.json"
+    destino_nc = dir_saida / f"{nome_base}.nao_compensou.json"
+
+    if not force:
+        if destino_gpg.is_file() and destino_meta.is_file():
+            msg = f"Já reencodado anteriormente em '{destino_gpg.name}' (use --force para refazer)."
+            log.info("PULADO: %s — %s", nome_base, msg)
+            return TarResult(
+                nome_base=nome_base,
+                arquivo_origem=tar_gpg_path,
+                status=TarStatus.PULADO,
+                tar_original_bytes=tar_orig_bytes,
+                arquivo_saida_gpg=destino_gpg,
+                arquivo_relatorio=destino_meta,
+                motivo=msg,
+            )
+        if destino_nc.is_file():
+            msg = f"Já avaliado anteriormente como não compensando ('{destino_nc.name}'; use --force para reavaliar)."
+            log.info("PULADO: %s — %s", nome_base, msg)
+            return TarResult(
+                nome_base=nome_base,
+                arquivo_origem=tar_gpg_path,
+                status=TarStatus.PULADO,
+                tar_original_bytes=tar_orig_bytes,
+                arquivo_relatorio=destino_nc,
+                motivo=msg,
+            )
+
+    checkpoint_anime = dir_checkpoint / nome_base
+    if force and checkpoint_anime.is_dir():
+        shutil.rmtree(checkpoint_anime, ignore_errors=True)
+    checkpoint_anime.mkdir(parents=True, exist_ok=True)
+
+    work_anime = dir_trabalho / f"{nome_base}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+    extracao_dir = work_anime / "origem"
+    encode_tmp_dir = work_anime / "encode_tmp"
+    montagem_dir = work_anime / "montagem"
+
+    try:
+        log.info("Extraindo '%s' (%s) para disco de trabalho...", tar_gpg_path.name, format_bytes(tar_orig_bytes))
+        descriptografar_e_extrair_tar(tar_gpg_path, extracao_dir, passphrase)
+        pasta_raiz = _identificar_pasta_raiz_extraida(extracao_dir, fallback_name=nome_base)
+
+        videos: list[tuple[Path, Path]] = []
+        nao_videos: list[tuple[Path, Path]] = []
+        for root, _dirs, files in os.walk(pasta_raiz):
+            root_path = Path(root)
+            for fname in sorted(files):
+                fpath = root_path / fname
+                rel = fpath.relative_to(pasta_raiz)
+                if is_video_file(fpath):
+                    videos.append((fpath, rel))
+                else:
+                    nao_videos.append((fpath, rel))
+
+        videos.sort(key=lambda item: str(item[1]).lower())
+        bytes_nao_videos = sum(p.stat().st_size for p, _ in nao_videos)
+        log.info(
+            "Conteúdo de '%s': %d vídeo(s) + %d arquivo(s) auxiliar(es) (%s).",
+            nome_base,
+            len(videos),
+            len(nao_videos),
+            format_bytes(bytes_nao_videos),
+        )
+
+        if not videos:
+            motivo = "Nenhum arquivo de vídeo encontrado dentro do .tar."
+            log.warning("NÃO COMPENSOU '%s': %s", nome_base, motivo)
+            nc_payload = {
+                "versao_schema": META_SCHEMA_VERSION,
+                "nome_pasta": pasta_raiz.name,
+                "arquivo_original": tar_gpg_path.name,
+                "tar_original_bytes": tar_orig_bytes,
+                "motivo_nao_compensou": motivo,
+                "resumo_episodios": {"total": 0, "video_av1": 0, "video_copiado_ou_mantido": 0},
+                "avisos_nao_compensou": [motivo],
+                "episodios": [],
+                "avaliado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            _atomic_write_json(destino_nc, nc_payload)
+            shutil.rmtree(checkpoint_anime, ignore_errors=True)
+            return TarResult(
+                nome_base=nome_base,
+                arquivo_origem=tar_gpg_path,
+                status=TarStatus.NAO_COMPENSOU,
+                tar_original_bytes=tar_orig_bytes,
+                arquivo_relatorio=destino_nc,
+                motivo=motivo,
+                avisos=[motivo],
+            )
+
+        episodios_reports: list[dict[str, Any]] = []
+        checkpoint_refs: list[tuple[Path, str, str]] = []  # (bin_gpg, sha256, rel_saida)
+
+        for idx, (video_path, rel_origem) in enumerate(videos, start=1):
+            log.info("  [%d/%d] Episódio: %s", idx, len(videos), rel_origem)
+            ep_key = _checkpoint_key(rel_origem)
+            ck_loaded = _carregar_checkpoint_episodio(checkpoint_anime, rel_origem)
+
+            if ck_loaded is not None:
+                bin_path, payload = ck_loaded
+                ep_report_dict = payload["report"]
+                log.info(
+                    "  [%d/%d] RETOMADO DO CHECKPOINT: %s (economia: %s | %.2f%%)",
+                    idx,
+                    len(videos),
+                    rel_origem,
+                    format_bytes(int(ep_report_dict["ganho_bytes"])),
+                    float(ep_report_dict["ganho_percent"]),
+                )
+                episodios_reports.append(ep_report_dict)
+                checkpoint_refs.append(
+                    (bin_path, str(payload["checkpoint_sha256"]), str(ep_report_dict["arquivo_relativo_saida"]))
+                )
+                continue
+
+            ep_out_dir = encode_tmp_dir / ep_key
+            chosen_path, ep_report = processar_episodio(
+                input_path=video_path,
+                rel_origem=rel_origem,
+                output_dir=ep_out_dir,
+                temp_dir=encode_tmp_dir / f"{ep_key}_tmp",
+                config=config,
+                logger=log,
+                ab_av1_runner=ab_av1_runner,
+                ffmpeg_runner=ffmpeg_runner,
+                probe_fn=probe_fn,
+            )
+
+            # Salva imediatamente o episódio escolhido criptografado no checkpoint do Drive.
+            ck_bin_path = checkpoint_anime / f"{ep_key}.bin.gpg"
+            ck_meta_path = checkpoint_anime / f"{ep_key}.ep.json"
+            ck_size, ck_sha = criptografar_arquivo_para_checkpoint(chosen_path, ck_bin_path, passphrase)
+
+            ep_report_dict = ep_report.to_dict()
+            _atomic_write_json(
+                ck_meta_path,
+                {
+                    "arquivo_relativo_origem": str(rel_origem),
+                    "checkpoint_sha256": ck_sha,
+                    "checkpoint_size_bytes": ck_size,
+                    "report": ep_report_dict,
+                },
+            )
+
+            # Libera imediatamente o arquivo temporário do disco do Colab.
+            shutil.rmtree(ep_out_dir, ignore_errors=True)
+            shutil.rmtree(encode_tmp_dir / f"{ep_key}_tmp", ignore_errors=True)
+
+            log.info(
+                "  [%d/%d] Checkpoint salvo: %s (%s -> %s | ganho: %s / %.2f%%)",
+                idx,
+                len(videos),
+                rel_origem.name,
+                format_bytes(ep_report.tamanho_original_bytes),
+                format_bytes(ep_report.tamanho_final_bytes),
+                format_bytes(ep_report.ganho_bytes),
+                ep_report.ganho_percent,
+            )
+            episodios_reports.append(ep_report_dict)
+            checkpoint_refs.append((ck_bin_path, ck_sha, ep_report.arquivo_relativo_saida))
+
+        # Consolida métricas e avisos do anime inteiro.
+        bytes_videos_orig = sum(int(ep["tamanho_original_bytes"]) for ep in episodios_reports)
+        bytes_videos_final = sum(int(ep["tamanho_final_bytes"]) for ep in episodios_reports)
+        total_conteudo_orig = bytes_videos_orig + bytes_nao_videos
+        total_conteudo_final = bytes_videos_final + bytes_nao_videos
+        ganho_conteudo_bytes = total_conteudo_orig - total_conteudo_final
+        ganho_conteudo_pct = (
+            round((ganho_conteudo_bytes / total_conteudo_orig) * 100.0, 2)
+            if total_conteudo_orig > 0
+            else 0.0
+        )
+
+        video_av1_count = sum(1 for ep in episodios_reports if ep["acao_video"] == "av1" and ep["reencodado"])
+        reencodados_count = sum(1 for ep in episodios_reports if ep["reencodado"])
+        nao_compensaram_eps = [ep for ep in episodios_reports if ep["nao_compensou"]]
+
+        avisos_consolidados: list[str] = []
+        for ep in episodios_reports:
+            if ep["nao_compensou"]:
+                avisos_consolidados.append(
+                    f"{ep['arquivo_relativo_origem']}: NÃO COMPENSOU — {ep['motivo_nao_compensou']}"
+                )
+            for av in ep.get("avisos") or []:
+                if not (ep["nao_compensou"] and av == ep["motivo_nao_compensou"]):
+                    avisos_consolidados.append(f"{ep['arquivo_relativo_origem']}: {av}")
+
+        resumo_episodios = {
+            "total": len(episodios_reports),
+            "reencodados": reencodados_count,
+            "video_av1": video_av1_count,
+            "video_copiado_ou_mantido": len(episodios_reports) - video_av1_count,
+            "nao_compensaram": len(nao_compensaram_eps),
+        }
+
+        motivo_tar_nc: str | None = None
+        if reencodados_count == 0:
+            motivo_tar_nc = (
+                "Nenhum episódio obteve redução de tamanho após análise (ab-av1 / áudio)."
+            )
+        elif ganho_conteudo_bytes <= 0 or ganho_conteudo_pct < config.min_tar_saving_percent:
+            motivo_tar_nc = (
+                f"Economia total do conteúdo ({format_bytes(ganho_conteudo_bytes)} / {ganho_conteudo_pct:.2f}%) "
+                f"ficou abaixo do ganho mínimo configurado ({config.min_tar_saving_percent:g}%)."
+            )
+
+        if motivo_tar_nc is not None:
+            log.warning("NÃO COMPENSOU '.tar' '%s': %s", nome_base, motivo_tar_nc)
+            if destino_gpg.exists() and force:
+                destino_gpg.unlink(missing_ok=True)
+                destino_meta.unlink(missing_ok=True)
+            nc_payload = {
+                "versao_schema": META_SCHEMA_VERSION,
+                "nome_pasta": pasta_raiz.name,
+                "arquivo_original": tar_gpg_path.name,
+                "tar_original_bytes": tar_orig_bytes,
+                "conteudo_original_bytes": total_conteudo_orig,
+                "conteudo_simulado_final_bytes": total_conteudo_final,
+                "ganho_conteudo_bytes": ganho_conteudo_bytes,
+                "ganho_conteudo_percent": ganho_conteudo_pct,
+                "motivo_nao_compensou": motivo_tar_nc,
+                "resumo_episodios": resumo_episodios,
+                "avisos_nao_compensou": avisos_consolidados,
+                "episodios": episodios_reports,
+                "avaliado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            _atomic_write_json(destino_nc, nc_payload)
+            shutil.rmtree(checkpoint_anime, ignore_errors=True)
+            return TarResult(
+                nome_base=nome_base,
+                arquivo_origem=tar_gpg_path,
+                status=TarStatus.NAO_COMPENSOU,
+                tar_original_bytes=tar_orig_bytes,
+                arquivo_relatorio=destino_nc,
+                motivo=motivo_tar_nc,
+                avisos=avisos_consolidados,
+            )
+
+        # Remonta a pasta final a partir dos checkpoints criptografados + arquivos auxiliares.
+        pasta_montagem = montagem_dir / pasta_raiz.name
+        pasta_montagem.mkdir(parents=True, exist_ok=True)
+
+        for src_aux, rel_aux in nao_videos:
+            dst_aux = pasta_montagem / rel_aux
+            dst_aux.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_aux, dst_aux)
+
+        for bin_gpg, expected_sha, rel_saida_str in checkpoint_refs:
+            dst_ep = pasta_montagem / rel_saida_str
+            descriptografar_arquivo_de_checkpoint(
+                bin_gpg,
+                dst_ep,
+                passphrase,
+                expected_sha256=expected_sha,
+            )
+
+        log.info("Empacotando e criptografando resultado final em '%s'...", destino_gpg.name)
+        tar_final_bytes, sha256_final, md5_final = empacotar_e_criptografar_pasta(
+            pasta_montagem,
+            destino_gpg,
+            passphrase,
+        )
+
+        ganho_tar_bytes = tar_orig_bytes - tar_final_bytes
+        ganho_tar_pct = round((ganho_tar_bytes / tar_orig_bytes) * 100.0, 2) if tar_orig_bytes > 0 else 0.0
+
+        # Verificação final real de tamanho do .tar.gpg resultante!
+        if ganho_tar_bytes <= 0 or ganho_tar_pct < config.min_tar_saving_percent:
+            destino_gpg.unlink(missing_ok=True)
+            motivo_final = (
+                f"Tamanho final do .tar.gpg ({format_bytes(tar_final_bytes)}) não trouxe ganho "
+                f"suficiente sobre o .tar.gpg original ({format_bytes(tar_orig_bytes)}): "
+                f"{format_bytes(ganho_tar_bytes)} ({ganho_tar_pct:.2f}% < {config.min_tar_saving_percent:g}%)."
+            )
+            log.warning("NÃO COMPENSOU '.tar' '%s': %s", nome_base, motivo_final)
+            nc_payload = {
+                "versao_schema": META_SCHEMA_VERSION,
+                "nome_pasta": pasta_raiz.name,
+                "arquivo_original": tar_gpg_path.name,
+                "tar_original_bytes": tar_orig_bytes,
+                "tar_simulado_final_bytes": tar_final_bytes,
+                "ganho_tar_bytes": ganho_tar_bytes,
+                "ganho_tar_percent": ganho_tar_pct,
+                "motivo_nao_compensou": motivo_final,
+                "resumo_episodios": resumo_episodios,
+                "avisos_nao_compensou": avisos_consolidados,
+                "episodios": episodios_reports,
+                "avaliado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            _atomic_write_json(destino_nc, nc_payload)
+            shutil.rmtree(checkpoint_anime, ignore_errors=True)
+            return TarResult(
+                nome_base=nome_base,
+                arquivo_origem=tar_gpg_path,
+                status=TarStatus.NAO_COMPENSOU,
+                tar_original_bytes=tar_orig_bytes,
+                arquivo_relatorio=destino_nc,
+                motivo=motivo_final,
+                avisos=avisos_consolidados,
+            )
+
+        if destino_nc.exists():
+            destino_nc.unlink(missing_ok=True)
+
+        meta_payload = {
+            "versao_schema": META_SCHEMA_VERSION,
+            "nome_pasta": pasta_raiz.name,
+            "arquivo_criptografado": destino_gpg.name,
+            "arquivo_original": tar_gpg_path.name,
+            "tamanho_original_bytes": total_conteudo_final,
+            "total_arquivos": len(videos) + len(nao_videos),
+            "tamanho_criptografado_bytes": tar_final_bytes,
+            "sha256_criptografado": sha256_final,
+            "md5_criptografado": md5_final,
+            "algoritmo_criptografia": ENCRYPTION_ALGORITHM,
+            "criado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "relatorio_reencode": {
+                "tar_original_bytes": tar_orig_bytes,
+                "tar_reencodado_bytes": tar_final_bytes,
+                "ganho_tar_bytes": ganho_tar_bytes,
+                "ganho_tar_percent": ganho_tar_pct,
+                "conteudo_original_bytes": total_conteudo_orig,
+                "conteudo_final_bytes": total_conteudo_final,
+                "ganho_conteudo_bytes": ganho_conteudo_bytes,
+                "ganho_conteudo_percent": ganho_conteudo_pct,
+                "parametros": {
+                    "encoder_video": "libsvtav1",
+                    "pix_fmt": config.pix_fmt,
+                    "preset": config.preset,
+                    "min_vmaf": config.min_vmaf,
+                    "max_encoded_percent": config.max_encoded_percent,
+                    "audio_bitrate_stereo_kbps": config.audio_bitrate_stereo_kbps,
+                    "audio_bitrate_surround_kbps": config.audio_bitrate_surround_kbps,
+                    "min_tar_saving_percent": config.min_tar_saving_percent,
+                },
+                "resumo_episodios": resumo_episodios,
+                "avisos_nao_compensou": avisos_consolidados,
+                "episodios": episodios_reports,
+            },
+        }
+        _atomic_write_json(destino_meta, meta_payload)
+        shutil.rmtree(checkpoint_anime, ignore_errors=True)
+
+        log.info(
+            "CONCLUÍDO '%s': %s -> %s (GANHO: %s | %.2f%%)",
+            nome_base,
+            format_bytes(tar_orig_bytes),
+            format_bytes(tar_final_bytes),
+            format_bytes(ganho_tar_bytes),
+            ganho_tar_pct,
+        )
+        return TarResult(
+            nome_base=nome_base,
+            arquivo_origem=tar_gpg_path,
+            status=TarStatus.REENCODADO,
+            tar_original_bytes=tar_orig_bytes,
+            tar_reencodado_bytes=tar_final_bytes,
+            ganho_tar_bytes=ganho_tar_bytes,
+            ganho_tar_percent=ganho_tar_pct,
+            arquivo_saida_gpg=destino_gpg,
+            arquivo_relatorio=destino_meta,
+            motivo="Reencodado e salvo em Animes/reencodados com sucesso.",
+            avisos=avisos_consolidados,
+        )
+
+    finally:
+        shutil.rmtree(work_anime, ignore_errors=True)
+
+
+def executar_reencode_lote(
+    dir_entrada: Path,
+    dir_saida: Path,
+    dir_checkpoint: Path,
+    dir_trabalho: Path,
+    passphrase: str | None,
+    config: EncodeConfig,
+    *,
+    apenas: list[str] | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    logger: logging.Logger | None = None,
+    ab_av1_runner: Callable[[Path, EncodeConfig, Path], AbAv1SearchResult] = run_ab_av1_crf_search,
+    ffmpeg_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    probe_fn: Callable[[Path], MediaInfo] = probe_media,
+) -> ReencodeBatchSummary:
+    """Processa todos os .tar.gpg em dir_entrada (Animes/original) um a um."""
+    log = logger or logging.getLogger("reencoding_animes.reencoder")
+    summary = ReencodeBatchSummary()
+
+    if not dir_entrada.is_dir():
+        raise FileNotFoundError(f"Pasta de entrada não encontrada: '{dir_entrada}'.")
+
+    if not dry_run:
+        exigir_ab_av1 = ab_av1_runner is run_ab_av1_crf_search
+        verificar_dependencias_reencode(exigir_ab_av1=exigir_ab_av1)
+        if not passphrase:
+            raise RuntimeError("Passphrase obrigatória fora do modo --dry-run.")
+
+    tars = sorted(
+        (p for p in dir_entrada.iterdir() if p.is_file() and p.name.endswith(".tar.gpg")),
+        key=lambda p: p.name.lower(),
+    )
+
+    if apenas:
+        filtros = {f.removesuffix(".tar.gpg").lower() for f in apenas}
+        tars = [p for p in tars if p.name[: -len(".tar.gpg")].lower() in filtros]
+
+    if not tars:
+        log.info("Nenhum arquivo .tar.gpg encontrado em '%s'. Nada a processar.", dir_entrada)
+        return summary
+
+    dir_saida.mkdir(parents=True, exist_ok=True)
+    total = len(tars)
+
+    for idx, tar_path in enumerate(tars, start=1):
+        nome_base = tar_path.name[: -len(".tar.gpg")]
+        log.info("=" * 60)
+        log.info("[%d/%d] Processando '%s' (%s)", idx, total, tar_path.name, format_bytes(tar_path.stat().st_size))
+
+        if dry_run:
+            destino_gpg = dir_saida / f"{nome_base}.tar.gpg"
+            destino_meta = dir_saida / f"{nome_base}.meta.json"
+            destino_nc = dir_saida / f"{nome_base}.nao_compensou.json"
+            if not force and ((destino_gpg.is_file() and destino_meta.is_file()) or destino_nc.is_file()):
+                log.info("[%d/%d] [DRY-RUN] PULARIA '%s' (já processado).", idx, total, nome_base)
+                summary.resultados.append(
+                    TarResult(
+                        nome_base=nome_base,
+                        arquivo_origem=tar_path,
+                        status=TarStatus.PULADO,
+                        tar_original_bytes=tar_path.stat().st_size,
+                        motivo="Simulação: já processado.",
+                    )
+                )
+            else:
+                ck_exists = (dir_checkpoint / nome_base).is_dir() and any((dir_checkpoint / nome_base).glob("*.ep.json"))
+                acao = "RETOMARIA DO CHECKPOINT E REENCODARIA" if ck_exists else "REENCODARIA"
+                log.info(
+                    "[%d/%d] [DRY-RUN] %s '%s' -> '%s'",
+                    idx,
+                    total,
+                    acao,
+                    tar_path.name,
+                    destino_gpg,
+                )
+                summary.resultados.append(
+                    TarResult(
+                        nome_base=nome_base,
+                        arquivo_origem=tar_path,
+                        status=TarStatus.SIMULADO,
+                        tar_original_bytes=tar_path.stat().st_size,
+                        motivo=f"Simulação: {acao.lower()}.",
+                    )
+                )
+            continue
+
+        try:
+            assert passphrase is not None
+            res = processar_tar_anime(
+                tar_gpg_path=tar_path,
+                dir_saida=dir_saida,
+                dir_checkpoint=dir_checkpoint,
+                dir_trabalho=dir_trabalho,
+                passphrase=passphrase,
+                config=config,
+                force=force,
+                logger=log,
+                ab_av1_runner=ab_av1_runner,
+                ffmpeg_runner=ffmpeg_runner,
+                probe_fn=probe_fn,
+            )
+            summary.resultados.append(res)
+            json_rel, md_rel = atualizar_relatorio_consolidado(dir_saida)
+            summary.relatorio_json = json_rel
+            summary.relatorio_md = md_rel
+        except Exception as exc:
+            msg = f"Erro ao processar '{tar_path.name}': {exc}"
+            log.error("[%d/%d] %s", idx, total, msg)
+            summary.resultados.append(
+                TarResult(
+                    nome_base=nome_base,
+                    arquivo_origem=tar_path,
+                    status=TarStatus.ERRO,
+                    tar_original_bytes=tar_path.stat().st_size,
+                    motivo=msg,
+                )
+            )
+
+    return summary
