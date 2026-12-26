@@ -15,7 +15,12 @@ for path_entry in (str(REPO_ROOT), str(MODULE_DIR)):
         sys.path.insert(0, path_entry)
 
 from encoder import EncodeConfig  # noqa: E402
-from reencoder import ReencodeBatchSummary, executar_reencode_lote, format_bytes  # noqa: E402
+from reencoder import (  # noqa: E402
+    ReencodeBatchSummary,
+    coletar_info_sistema,
+    executar_reencode_lote,
+    format_bytes,
+)
 from shared.env import DEFAULT_PASSPHRASE_ENV_VAR, EnvError, get_passphrase  # noqa: E402
 from shared.logging_utils import setup_logging  # noqa: E402
 
@@ -219,18 +224,41 @@ def run_cli(
         min_tar_saving_percent=args.min_ganho_percent,
     )
 
-    logger.info("Entrada (.tar.gpg) : %s", args.dir_entrada)
-    logger.info("Saída (reencodados): %s", args.dir_saida)
-    logger.info("Checkpoint (Drive) : %s", args.dir_checkpoint)
-    logger.info("Disco de trabalho  : %s", args.dir_trabalho)
+    sys_info = coletar_info_sistema(args.dir_trabalho, args.dir_saida)
+    ram_txt = (
+        f"{format_bytes(sys_info['ram_avail_bytes'])} livre / {format_bytes(sys_info['ram_total_bytes'])} total"
+        if sys_info["ram_total_bytes"] and sys_info["ram_avail_bytes"]
+        else "desconhecida"
+    )
+    free_work_txt = format_bytes(sys_info["free_work_bytes"]) if sys_info["free_work_bytes"] is not None else "?"
+    free_out_txt = format_bytes(sys_info["free_output_bytes"]) if sys_info["free_output_bytes"] is not None else "?"
+
+    logger.info("=" * 60)
+    logger.info("AMBIENTE E CONFIGURAÇÃO DO REENCODE")
+    logger.info("  CPU              : %s (%d núcleo(s)/vCPU)", sys_info["cpu_model"], sys_info["cpu_count"])
+    logger.info("  RAM              : %s", ram_txt)
+    if sys_info["gpu"]:
+        logger.info("  GPU detectada    : %s (obs.: libsvtav1 usa CPU)", sys_info["gpu"])
+    else:
+        logger.info("  GPU detectada    : nenhuma (encode via CPU com libsvtav1)")
+    logger.info("  Disco trabalho   : %s (livre: %s)", args.dir_trabalho, free_work_txt)
+    logger.info("  Saída (Drive)    : %s (livre: %s)", args.dir_saida, free_out_txt)
+    logger.info("  Entrada (.tar)   : %s", args.dir_entrada)
+    logger.info("  Checkpoint       : %s", args.dir_checkpoint)
     logger.info(
-        "Perfil             : SVT-AV1 10-bit preset=%d | VMAF>=%g | max=%g%% | Opus %dk/%dk",
+        "  Vídeo            : libsvtav1 10-bit (%s) | preset=%d | VMAF>=%g | max=%g%%",
+        config.pix_fmt,
         config.preset,
         config.min_vmaf,
         config.max_encoded_percent,
+    )
+    logger.info(
+        "  Áudio / Container: Opus %dk (<=2ch) / %dk (5.1+) | MKV (legendas/fontes preservadas)",
         config.audio_bitrate_stereo_kbps,
         config.audio_bitrate_surround_kbps,
     )
+    logger.info("  Ganho mínimo .tar: %g%%", config.min_tar_saving_percent)
+    logger.info("=" * 60)
 
     kwargs = {}
     if ab_av1_runner is not None:

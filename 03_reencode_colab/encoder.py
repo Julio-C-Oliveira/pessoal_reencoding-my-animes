@@ -305,13 +305,23 @@ def _run_ffmpeg_with_progress(
                     if should_log:
                         last_milestone = max(last_milestone, milestone)
                         last_log_time = now
+                        eta_txt = ""
+                        if value != "end":
+                            try:
+                                spd = float(current_speed.rstrip("x"))
+                                if spd > 0:
+                                    rem_video = max(0.0, duration_sec - elapsed_sec)
+                                    eta_txt = f" | restante: ~{_format_duration(rem_video / spd)}"
+                            except ValueError:
+                                pass
                         logger.info(
-                            "    [ffmpeg] %s: %d%% (%s / %s | vel: %s)",
+                            "    [ffmpeg] %s: %d%% (%s / %s | vel: %s%s)",
                             ep_name,
                             100 if value == "end" else pct,
                             _format_duration(elapsed_sec),
                             _format_duration(duration_sec),
                             current_speed,
+                            eta_txt,
                         )
                 elif value == "end" or (now - last_log_time >= 30.0):
                     last_log_time = now

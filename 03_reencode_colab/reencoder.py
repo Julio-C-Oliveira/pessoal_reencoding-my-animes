@@ -10,7 +10,9 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -94,6 +96,123 @@ def format_bytes(num_bytes: int) -> str:
             return f"{sign}{value:.2f} {unit}" if unit != "B" else f"{sign}{int(value)} B"
         value /= 1024.0
     return f"{sign}{abs(num_bytes)} B"
+
+
+def format_duration_human(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    if m > 0:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def coletar_info_sistema(dir_trabalho: Path, dir_saida: Path) -> dict[str, Any]:
+    """Coleta informações de CPU, RAM, GPU e espaço livre em disco para exibição antes do reencode."""
+    cpu_count = os.cpu_count() or 1
+    cpu_model = "desconhecida"
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name") and ":" in line:
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+
+    ram_total_bytes: int | None = None
+    ram_avail_bytes: int | None = None
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                ram_total_bytes = int(line.split()[1]) * 1024
+            elif line.startswith("MemAvailable:"):
+                ram_avail_bytes = int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+
+    gpu_info: str | None = None
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                gpu_info = proc.stdout.strip().splitlines()[0]
+        except Exception:
+            pass
+
+    def _free_space(path: Path) -> int | None:
+        probe = path
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            return shutil.disk_usage(probe).free
+        except OSError:
+            return None
+
+    return {
+        "cpu_model": cpu_model,
+        "cpu_count": cpu_count,
+        "ram_total_bytes": ram_total_bytes,
+        "ram_avail_bytes": ram_avail_bytes,
+        "gpu": gpu_info,
+        "free_work_bytes": _free_space(dir_trabalho),
+        "free_output_bytes": _free_space(dir_saida),
+    }
+
+
+def estimar_tempo_reencode_segundos(
+    total_video_sec: float,
+    num_episodios_restantes: int,
+    *,
+    altura_media: int,
+    preset: int,
+    cpu_count: int,
+) -> tuple[float, float]:
+    """Estima faixa (otimista, conservadora) em segundos para SVT-AV1 10-bit + busca ab-av1.
+
+    Referência aproximada para anime em CPU:
+    - 1080p preset 4 com 4 vCPUs ~ 0.45x a 0.90x do tempo real (+ ~2-4 min de busca ab-av1/ep).
+    - Escala sublinearmente com vCPUs (SVT-AV1 aproveita bem até ~8-12 threads) e com resolução/preset.
+    """
+    if num_episodios_restantes <= 0 or total_video_sec <= 0:
+        return 0.0, 0.0
+
+    # Fator de resolução relativo a 1080p.
+    if altura_media <= 540:
+        res_factor = 0.35
+    elif altura_media <= 760:
+        res_factor = 0.55
+    elif altura_media <= 1150:
+        res_factor = 1.0
+    else:
+        res_factor = 3.2
+
+    # Fator de preset relativo ao preset 4 (cada passo mais lento ~1.6x, mais rápido ~0.65x).
+    preset_factor = 1.6 ** (4 - preset) if preset < 4 else 0.7 ** (preset - 4)
+
+    # Escala de threads relativa a 4 vCPUs (eficiência sublinear acima de 4 núcleos).
+    eff_cpus = max(1.0, float(cpu_count))
+    cpu_speedup = (eff_cpus / 4.0) ** 0.72
+
+    # Tempo de encode em segundos por segundo de vídeo (base 1080p, preset 4, 4 vCPUs).
+    sec_per_vid_otimista = (1.15 * res_factor * preset_factor) / cpu_speedup
+    sec_per_vid_conservador = (2.40 * res_factor * preset_factor) / cpu_speedup
+
+    # Overhead do ab-av1 crf-search (~4 a 6 testes curtos por episódio).
+    ab_otimista = num_episodios_restantes * max(45.0, (90.0 * res_factor * preset_factor) / cpu_speedup)
+    ab_conservador = num_episodios_restantes * max(90.0, (210.0 * res_factor * preset_factor) / cpu_speedup)
+
+    return (
+        total_video_sec * sec_per_vid_otimista + ab_otimista,
+        total_video_sec * sec_per_vid_conservador + ab_conservador,
+    )
 
 
 def verificar_dependencias_reencode(*, exigir_ab_av1: bool = True) -> None:
@@ -823,6 +942,66 @@ def processar_tar_anime(
         episodios_reports: list[dict[str, Any]] = []
         checkpoint_refs: list[tuple[Path, str, str]] = []  # (bin_gpg, sha256, rel_saida)
 
+        # Raio-X rápido do anime antes de iniciar o reencode (duração, codecs, checkpoints e estimativa).
+        total_duracao_restante = 0.0
+        alturas: list[int] = []
+        codecs_video_ctr: Counter[str] = Counter()
+        codecs_audio_ctr: Counter[str] = Counter()
+        ja_no_checkpoint = 0
+
+        for video_path, rel_origem in videos:
+            tem_ck = _carregar_checkpoint_episodio(checkpoint_anime, rel_origem) is not None
+            if tem_ck:
+                ja_no_checkpoint += 1
+            try:
+                info = probe_fn(video_path)
+                if info.primary_video:
+                    pv = info.primary_video
+                    v_label = f"{pv.codec_name} {pv.height}p" if pv.height else pv.codec_name
+                    codecs_video_ctr[v_label] += 1
+                    if pv.height:
+                        alturas.append(pv.height)
+                for a in info.audio_streams:
+                    codecs_audio_ctr[f"{a.codec_name} {a.channels}ch"] += 1
+                if not tem_ck and info.duration_sec:
+                    total_duracao_restante += info.duration_sec
+            except Exception:
+                pass
+
+        eps_restantes_init = len(videos) - ja_no_checkpoint
+        altura_media = int(sum(alturas) / len(alturas)) if alturas else 1080
+        cpu_count = os.cpu_count() or 1
+        est_min, est_max = estimar_tempo_reencode_segundos(
+            total_duracao_restante,
+            eps_restantes_init,
+            altura_media=altura_media,
+            preset=config.preset,
+            cpu_count=cpu_count,
+        )
+        log.info("  --- Plano do anime '%s' ---", nome_base)
+        if codecs_video_ctr:
+            log.info("  Vídeo origem      : %s", ", ".join(f"{k} (x{v})" for k, v in codecs_video_ctr.items()))
+        if codecs_audio_ctr:
+            log.info("  Áudio origem      : %s", ", ".join(f"{k} (x{v})" for k, v in codecs_audio_ctr.items()))
+        log.info(
+            "  Episódios         : %d total | %d já no checkpoint | %d a processar",
+            len(videos),
+            ja_no_checkpoint,
+            eps_restantes_init,
+        )
+        if eps_restantes_init > 0 and total_duracao_restante > 0:
+            log.info(
+                "  Duração restante  : %s de vídeo | Estimativa inicial (%d vCPUs, preset %d): ~%s a %s",
+                format_duration_human(total_duracao_restante),
+                cpu_count,
+                config.preset,
+                format_duration_human(est_min),
+                format_duration_human(est_max),
+            )
+            log.info("  (A estimativa se recalibra automaticamente com o ritmo real após o 1º episódio.)")
+
+        tempos_reais_ep: list[float] = []
+
         for idx, (video_path, rel_origem) in enumerate(videos, start=1):
             log.info("  [%d/%d] Episódio: %s", idx, len(videos), rel_origem)
             ep_key = _checkpoint_key(rel_origem)
@@ -845,6 +1024,7 @@ def processar_tar_anime(
                 )
                 continue
 
+            t_ep_inicio = time.monotonic()
             ep_out_dir = encode_tmp_dir / ep_key
             chosen_path, ep_report = processar_episodio(
                 input_path=video_path,
@@ -878,15 +1058,25 @@ def processar_tar_anime(
             shutil.rmtree(ep_out_dir, ignore_errors=True)
             shutil.rmtree(encode_tmp_dir / f"{ep_key}_tmp", ignore_errors=True)
 
+            duracao_ep_real = time.monotonic() - t_ep_inicio
+            tempos_reais_ep.append(duracao_ep_real)
+            faltam = len(videos) - idx
+            eta_info = ""
+            if faltam > 0:
+                media_ep = sum(tempos_reais_ep) / len(tempos_reais_ep)
+                eta_info = f" | ritmo real: ~{format_duration_human(media_ep)}/ep -> faltam {faltam} ep(s) (~{format_duration_human(media_ep * faltam)})"
+
             log.info(
-                "  [%d/%d] Checkpoint salvo: %s (%s -> %s | ganho: %s / %.2f%%)",
+                "  [%d/%d] Checkpoint salvo (%s): %s (%s -> %s | ganho: %s / %.2f%%)%s",
                 idx,
                 len(videos),
+                format_duration_human(duracao_ep_real),
                 rel_origem.name,
                 format_bytes(ep_report.tamanho_original_bytes),
                 format_bytes(ep_report.tamanho_final_bytes),
                 format_bytes(ep_report.ganho_bytes),
                 ep_report.ganho_percent,
+                eta_info,
             )
             episodios_reports.append(ep_report_dict)
             checkpoint_refs.append((ck_bin_path, ck_sha, ep_report.arquivo_relativo_saida))

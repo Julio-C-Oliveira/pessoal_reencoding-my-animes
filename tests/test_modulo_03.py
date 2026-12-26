@@ -28,8 +28,10 @@ from encoder import (  # noqa: E402
 )
 from media_probe import AudioStreamInfo, probe_media  # noqa: E402
 from reencoder import (  # noqa: E402
+    coletar_info_sistema,
     descriptografar_e_extrair_tar,
     empacotar_e_criptografar_pasta,
+    estimar_tempo_reencode_segundos,
 )
 
 
@@ -172,6 +174,22 @@ class TestModulo03Unit(unittest.TestCase):
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
         self.assertGreaterEqual(len(nb["cells"]), 6)
+
+    def test_estimativa_tempo_e_info_sistema(self) -> None:
+        info = coletar_info_sistema(Path("/tmp"), Path("/tmp"))
+        self.assertGreaterEqual(info["cpu_count"], 1)
+        self.assertIsNotNone(info["free_work_bytes"])
+
+        # 12 episódios de 24 min em 1080p preset 4 com 2 vCPUs deve ser maior que com 8 vCPUs
+        min_2cpu, max_2cpu = estimar_tempo_reencode_segundos(
+            12 * 24 * 60, 12, altura_media=1080, preset=4, cpu_count=2
+        )
+        min_8cpu, max_8cpu = estimar_tempo_reencode_segundos(
+            12 * 24 * 60, 12, altura_media=1080, preset=4, cpu_count=8
+        )
+        self.assertGreater(max_2cpu, min_2cpu)
+        self.assertGreater(min_2cpu, min_8cpu)
+        self.assertGreater(max_2cpu, max_8cpu)
 
 
 class TestModulo03EndToEnd(unittest.TestCase):
