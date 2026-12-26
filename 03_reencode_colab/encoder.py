@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -180,16 +182,156 @@ def build_ab_av1_command(
     return cmd
 
 
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
 def run_ab_av1_crf_search(
     input_path: Path,
     config: EncodeConfig,
     temp_dir: Path,
+    *,
+    logger: logging.Logger | None = None,
 ) -> AbAv1SearchResult:
-    """Executa ab-av1 crf-search para descobrir o melhor CRF do episódio."""
+    """Executa ab-av1 crf-search exibindo cada tentativa de CRF/VMAF em tempo real."""
+    log = logger or logging.getLogger("reencoding_animes.encoder")
     temp_dir.mkdir(parents=True, exist_ok=True)
     cmd = build_ab_av1_command(input_path, config, temp_dir)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return parse_ab_av1_output(proc.returncode, proc.stdout, proc.stderr)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    def _read_stream(stream, target: list[str], prefix: str) -> None:
+        if stream is None:
+            return
+        try:
+            for raw_line in stream:
+                target.append(raw_line)
+                clean = raw_line.strip()
+                if not clean:
+                    continue
+                lower = clean.lower()
+                if any(tok in lower for tok in ("crf ", "vmaf", "sample", "predicted", "error", "failed")):
+                    log.info("    [ab-av1] %s", clean)
+        finally:
+            stream.close()
+
+    t_out = threading.Thread(target=_read_stream, args=(proc.stdout, stdout_lines, "out"), daemon=True)
+    t_err = threading.Thread(target=_read_stream, args=(proc.stderr, stderr_lines, "err"), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    returncode = proc.wait()
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    return parse_ab_av1_output(returncode, "".join(stdout_lines), "".join(stderr_lines))
+
+
+def _run_ffmpeg_with_progress(
+    ffmpeg_cmd: list[str],
+    *,
+    ep_name: str,
+    duration_sec: float | None,
+    logger: logging.Logger,
+) -> subprocess.CompletedProcess[str]:
+    """Executa ffmpeg exibindo progresso percentual e velocidade periodicamente."""
+    # Insere -progress pipe:1 -nostats logo antes do arquivo de saída (último argumento).
+    cmd_with_progress = [*ffmpeg_cmd[:-1], "-nostats", "-progress", "pipe:1", ffmpeg_cmd[-1]]
+
+    proc = subprocess.Popen(
+        cmd_with_progress,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stderr_lines: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                stderr_lines.append(line)
+        finally:
+            proc.stderr.close()
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+
+    last_milestone = -1
+    last_log_time = time.monotonic()
+    current_speed = "?"
+    current_out_us = 0
+
+    assert proc.stdout is not None
+    try:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key == "speed":
+                current_speed = value.strip() or "?"
+            elif key in ("out_time_us", "out_time_ms"):
+                try:
+                    raw_val = int(value.strip())
+                    # Em ffmpeg, tanto out_time_us quanto out_time_ms são em microssegundos.
+                    if raw_val >= 0:
+                        current_out_us = raw_val
+                except ValueError:
+                    pass
+            elif key == "progress":
+                now = time.monotonic()
+                elapsed_sec = current_out_us / 1_000_000.0
+                if duration_sec and duration_sec > 0:
+                    pct = min(100, int((elapsed_sec / duration_sec) * 100))
+                    milestone = (pct // 5) * 5
+                    should_log = (
+                        value == "end"
+                        or (milestone > last_milestone and milestone > 0)
+                        or (now - last_log_time >= 30.0)
+                    )
+                    if should_log:
+                        last_milestone = max(last_milestone, milestone)
+                        last_log_time = now
+                        logger.info(
+                            "    [ffmpeg] %s: %d%% (%s / %s | vel: %s)",
+                            ep_name,
+                            100 if value == "end" else pct,
+                            _format_duration(elapsed_sec),
+                            _format_duration(duration_sec),
+                            current_speed,
+                        )
+                elif value == "end" or (now - last_log_time >= 30.0):
+                    last_log_time = now
+                    logger.info(
+                        "    [ffmpeg] %s: tempo processado %s (vel: %s)",
+                        ep_name,
+                        _format_duration(elapsed_sec),
+                        current_speed,
+                    )
+    finally:
+        proc.stdout.close()
+
+    rc = proc.wait()
+    t_err.join(timeout=5)
+    return subprocess.CompletedProcess(
+        args=ffmpeg_cmd,
+        returncode=rc,
+        stdout="",
+        stderr="".join(stderr_lines),
+    )
 
 
 def planejar_faixas_audio(
@@ -507,8 +649,15 @@ def processar_episodio(
     )
     log.debug("Executando ffmpeg: %s", ffmpeg_cmd)
 
-    runner = ffmpeg_runner or (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False))
-    proc = runner(ffmpeg_cmd)
+    if ffmpeg_runner is not None:
+        proc = ffmpeg_runner(ffmpeg_cmd)
+    else:
+        proc = _run_ffmpeg_with_progress(
+            ffmpeg_cmd,
+            ep_name=rel_origem.name,
+            duration_sec=orig_info.duration_sec,
+            logger=log,
+        )
     if proc.returncode != 0:
         output_path.unlink(missing_ok=True)
         stderr = (proc.stderr or "").strip() or "sem detalhes"

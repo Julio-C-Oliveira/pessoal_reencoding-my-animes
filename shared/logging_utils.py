@@ -8,6 +8,11 @@ import sys
 
 def setup_logging(verbose: bool = False) -> logging.Logger:
     """Configura e retorna o logger raiz do pipeline."""
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+        except Exception:
+            pass
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
