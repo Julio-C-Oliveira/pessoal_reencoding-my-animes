@@ -16,7 +16,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
 from typing import IO, Any, Callable
 
 from encoder import (
@@ -167,6 +168,17 @@ def coletar_info_sistema(dir_trabalho: Path, dir_saida: Path) -> dict[str, Any]:
     }
 
 
+def _res_factor_para_altura(altura: int) -> float:
+    """Fator relativo de custo computacional por resolução (referência: 1080p = 1.0)."""
+    if altura <= 540:
+        return 0.35
+    if altura <= 760:
+        return 0.55
+    if altura <= 1150:
+        return 1.0
+    return 3.2
+
+
 def estimar_tempo_reencode_segundos(
     total_video_sec: float,
     num_episodios_restantes: int,
@@ -184,15 +196,7 @@ def estimar_tempo_reencode_segundos(
     if num_episodios_restantes <= 0 or total_video_sec <= 0:
         return 0.0, 0.0
 
-    # Fator de resolução relativo a 1080p.
-    if altura_media <= 540:
-        res_factor = 0.35
-    elif altura_media <= 760:
-        res_factor = 0.55
-    elif altura_media <= 1150:
-        res_factor = 1.0
-    else:
-        res_factor = 3.2
+    res_factor = _res_factor_para_altura(altura_media)
 
     # Fator de preset relativo ao preset 4 (cada passo mais lento ~1.6x, mais rápido ~0.65x).
     preset_factor = 1.6 ** (4 - preset) if preset < 4 else 0.7 ** (preset - 4)
@@ -213,6 +217,46 @@ def estimar_tempo_reencode_segundos(
         total_video_sec * sec_per_vid_otimista + ab_otimista,
         total_video_sec * sec_per_vid_conservador + ab_conservador,
     )
+
+
+def estimar_tempo_episodios_segundos(
+    episodios_pendentes: list[tuple[float, int]],
+    *,
+    preset: int,
+    cpu_count: int,
+) -> tuple[float, float]:
+    """Soma a estimativa (otimista, conservadora) episódio a episódio com sua duração e altura reais."""
+    total_min = 0.0
+    total_max = 0.0
+    for duracao_sec, altura in episodios_pendentes:
+        if duracao_sec <= 0:
+            continue
+        ep_min, ep_max = estimar_tempo_reencode_segundos(
+            duracao_sec,
+            1,
+            altura_media=altura,
+            preset=preset,
+            cpu_count=cpu_count,
+        )
+        total_min += ep_min
+        total_max += ep_max
+    return total_min, total_max
+
+
+@lru_cache(maxsize=1)
+def _suporta_tar_sort_name() -> bool:
+    """Verifica se o binário 'tar' disponível suporta --sort=name (GNU tar >= 1.28)."""
+    try:
+        proc = subprocess.run(
+            ["tar", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return "--sort=" in (proc.stdout + proc.stderr)
+    except OSError:
+        return False
 
 
 def verificar_dependencias_reencode(*, exigir_ab_av1: bool = True) -> None:
@@ -402,7 +446,10 @@ def empacotar_e_criptografar_pasta(
     tamanho = 0
 
     try:
-        tar_cmd = ["tar", "-C", str(pasta_origem.parent), "-cf", "-", pasta_origem.name]
+        tar_cmd = ["tar"]
+        if _suporta_tar_sort_name():
+            tar_cmd.append("--sort=name")
+        tar_cmd.extend(["-C", str(pasta_origem.parent), "-cf", "-", pasta_origem.name])
         gpg_cmd = [
             "gpg",
             "--batch",
@@ -594,20 +641,22 @@ def descriptografar_arquivo_de_checkpoint(
     passphrase: str,
     *,
     expected_sha256: str | None = None,
+    meta_checkpoint_path: Path | None = None,
+    remover_se_corrompido: bool = False,
 ) -> None:
-    """Valida SHA-256 (se informado) e descriptografa um episódio do checkpoint para disco local."""
-    if expected_sha256 is not None:
-        atual = _sha256_file(origem_gpg)
-        if atual != expected_sha256:
-            raise RuntimeError(
-                f"Checkpoint corrompido em '{origem_gpg.name}': "
-                f"SHA-256 esperado={expected_sha256}, atual={atual}."
-            )
-
+    """Descriptografa um episódio do checkpoint validando SHA-256 em passagem única."""
     destino_file.parent.mkdir(parents=True, exist_ok=True)
     r_fd, w_fd = os.pipe()
     gpg_proc: subprocess.Popen[bytes] | None = None
     gpg_err_chunks: list[bytes] = []
+    feeder_error: list[BaseException | None] = [None]
+    hasher = hashlib.sha256()
+
+    def _limpar_checkpoint_corrompido() -> None:
+        if remover_se_corrompido:
+            origem_gpg.unlink(missing_ok=True)
+            if meta_checkpoint_path is not None:
+                meta_checkpoint_path.unlink(missing_ok=True)
 
     try:
         gpg_cmd = [
@@ -620,10 +669,10 @@ def descriptografar_arquivo_de_checkpoint(
             "--passphrase-fd",
             str(r_fd),
             "--decrypt",
-            str(origem_gpg),
         ]
         gpg_proc = subprocess.Popen(
             gpg_cmd,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             pass_fds=(r_fd,),
@@ -642,6 +691,36 @@ def descriptografar_arquivo_de_checkpoint(
         t_gpg = threading.Thread(target=_drain_stream, args=(gpg_proc.stderr, gpg_err_chunks), daemon=True)
         t_gpg.start()
 
+        def _feed_ciphertext() -> None:
+            assert gpg_proc is not None and gpg_proc.stdin is not None
+            try:
+                with open(origem_gpg, "rb") as src_handle:
+                    while True:
+                        chunk = src_handle.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        try:
+                            gpg_proc.stdin.write(chunk)
+                        except (BrokenPipeError, OSError):
+                            # Continua calculando SHA-256 do restante para diagnóstico preciso.
+                            while True:
+                                rest = src_handle.read(CHUNK_SIZE)
+                                if not rest:
+                                    break
+                                hasher.update(rest)
+                            break
+            except BaseException as exc:
+                feeder_error[0] = exc
+            finally:
+                try:
+                    gpg_proc.stdin.close()
+                except OSError:
+                    pass
+
+        t_feed = threading.Thread(target=_feed_ciphertext, daemon=True)
+        t_feed.start()
+
         assert gpg_proc.stdout is not None
         with open(destino_file, "wb") as out_handle:
             while True:
@@ -651,10 +730,27 @@ def descriptografar_arquivo_de_checkpoint(
                 out_handle.write(chunk)
         gpg_proc.stdout.close()
 
+        t_feed.join(timeout=30)
         gpg_rc = gpg_proc.wait()
         t_gpg.join(timeout=5)
+
+        if feeder_error[0] is not None:
+            destino_file.unlink(missing_ok=True)
+            raise feeder_error[0]
+
+        if expected_sha256 is not None:
+            atual = hasher.hexdigest()
+            if atual != expected_sha256:
+                destino_file.unlink(missing_ok=True)
+                _limpar_checkpoint_corrompido()
+                raise RuntimeError(
+                    f"Checkpoint corrompido em '{origem_gpg.name}': "
+                    f"SHA-256 esperado={expected_sha256}, atual={atual}."
+                )
+
         if gpg_rc != 0:
             destino_file.unlink(missing_ok=True)
+            _limpar_checkpoint_corrompido()
             err = b"".join(gpg_err_chunks).decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"gpg --decrypt falhou no checkpoint '{origem_gpg.name}': {err}")
 
@@ -685,13 +781,21 @@ def _identificar_pasta_raiz_extraida(extracao_dir: Path, fallback_name: str) -> 
 
 
 def _checkpoint_key(rel_path: Path) -> str:
-    return hashlib.sha256(str(rel_path).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(rel_path.as_posix().encode("utf-8")).hexdigest()[:16]
 
 
 def _carregar_checkpoint_episodio(
     checkpoint_dir: Path,
     rel_origem: Path,
-) -> tuple[Path, dict[str, Any]] | None:
+    *,
+    verificar_sha256: bool = False,
+) -> tuple[Path, Path, dict[str, Any]] | None:
+    """Carrega metadados do checkpoint de um episódio.
+
+    Por padrão valida existência, JSON e tamanho exato de .bin.gpg (evitando leituras
+    repetidas de dezenas de GB no Google Drive FUSE); o SHA-256 é validado em passagem
+    única durante a remontagem final (ou imediatamente se verificar_sha256=True).
+    """
     key = _checkpoint_key(rel_origem)
     meta_path = checkpoint_dir / f"{key}.ep.json"
     bin_path = checkpoint_dir / f"{key}.bin.gpg"
@@ -699,12 +803,99 @@ def _carregar_checkpoint_episodio(
         return None
     try:
         payload = json.loads(meta_path.read_text(encoding="utf-8"))
-        expected_sha = payload.get("checkpoint_sha256")
-        if not isinstance(expected_sha, str) or _sha256_file(bin_path) != expected_sha:
+        if not isinstance(payload, dict) or not isinstance(payload.get("report"), dict):
             return None
-        return bin_path, payload
+        expected_sha = payload.get("checkpoint_sha256")
+        if not isinstance(expected_sha, str) or not expected_sha:
+            return None
+        expected_size = payload.get("checkpoint_size_bytes")
+        actual_size = bin_path.stat().st_size
+        if actual_size <= 0:
+            return None
+        if isinstance(expected_size, int) and expected_size > 0 and actual_size != expected_size:
+            return None
+        if verificar_sha256 and _sha256_file(bin_path) != expected_sha:
+            return None
+        return bin_path, meta_path, payload
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _planejar_caminhos_saida(videos: list[tuple[Path, Path]]) -> dict[Path, Path]:
+    """Mapeia cada rel_origem para seu caminho .mkv de saída sem colisões na mesma subpasta."""
+    reservados: set[str] = set()
+    plano: dict[Path, Path] = {}
+
+    # 1ª passagem: arquivos que já são .mkv mantêm o próprio nome.
+    for _fpath, rel in videos:
+        if rel.suffix.lower() == ".mkv":
+            plano[rel] = rel
+            reservados.add(rel.as_posix().lower())
+
+    # 2ª passagem: arquivos não-.mkv convertem para .mkv, desambiguando se colidirem.
+    for _fpath, rel in videos:
+        if rel in plano:
+            continue
+        candidato = rel.with_suffix(".mkv")
+        chave = candidato.as_posix().lower()
+        if chave not in reservados:
+            plano[rel] = candidato
+            reservados.add(chave)
+            continue
+
+        ext_tag = rel.suffix.lstrip(".").lower() or "vid"
+        desamb = rel.with_name(f"{rel.stem}__{ext_tag}.mkv")
+        contador = 2
+        while desamb.as_posix().lower() in reservados:
+            desamb = rel.with_name(f"{rel.stem}__{ext_tag}_{contador:02d}.mkv")
+            contador += 1
+        plano[rel] = desamb
+        reservados.add(desamb.as_posix().lower())
+
+    return plano
+
+
+def _subpasta_de_caminho_relativo(rel_str: str) -> str:
+    parent = PurePosixPath(rel_str.replace("\\", "/")).parent.as_posix()
+    return "." if parent in ("", ".") else parent
+
+
+def _gerar_resumo_subpastas(episodios_reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Agrupa estatísticas de economia por subpasta ('.' representa arquivos na raiz)."""
+    grupos: dict[str, list[dict[str, Any]]] = {}
+    for ep in episodios_reports:
+        rel_str = str(ep.get("arquivo_relativo_origem") or "")
+        sub = _subpasta_de_caminho_relativo(rel_str)
+        grupos.setdefault(sub, []).append(ep)
+
+    def _sort_key(sub: str) -> tuple[int, str]:
+        return (0, "") if sub == "." else (1, sub.lower())
+
+    resumos: list[dict[str, Any]] = []
+    for sub in sorted(grupos.keys(), key=_sort_key):
+        eps = grupos[sub]
+        orig = sum(int(e.get("tamanho_original_bytes") or 0) for e in eps)
+        final = sum(int(e.get("tamanho_final_bytes") or 0) for e in eps)
+        ganho = orig - final
+        ganho_pct = round((ganho / orig) * 100.0, 2) if orig > 0 else 0.0
+        video_av1 = sum(1 for e in eps if e.get("acao_video") == "av1" and e.get("reencodado"))
+        reencodados = sum(1 for e in eps if e.get("reencodado"))
+        nao_comp = sum(1 for e in eps if e.get("nao_compensou"))
+        resumos.append(
+            {
+                "subpasta": sub,
+                "total_episodios": len(eps),
+                "reencodados": reencodados,
+                "video_av1": video_av1,
+                "video_copiado_ou_mantido": len(eps) - video_av1,
+                "nao_compensaram": nao_comp,
+                "original_bytes": orig,
+                "final_bytes": final,
+                "ganho_bytes": ganho,
+                "ganho_percent": ganho_pct,
+            }
+        )
+    return resumos
 
 
 def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
@@ -720,6 +911,10 @@ def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
         rel = data.get("relatorio_reencode")
         if not isinstance(rel, dict):
             continue
+        resumo_sub = rel.get("resumo_subpastas")
+        if not isinstance(resumo_sub, list):
+            eps_raw = rel.get("episodios")
+            resumo_sub = _gerar_resumo_subpastas(eps_raw) if isinstance(eps_raw, list) and eps_raw else []
         registros.append(
             {
                 "nome": meta_path.name[: -len(".meta.json")],
@@ -729,6 +924,7 @@ def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
                 "ganho_tar_bytes": int(rel.get("ganho_tar_bytes", 0)),
                 "ganho_tar_percent": float(rel.get("ganho_tar_percent", 0.0)),
                 "resumo_episodios": rel.get("resumo_episodios") or {},
+                "resumo_subpastas": resumo_sub,
                 "avisos_nao_compensou": rel.get("avisos_nao_compensou") or [],
                 "atualizado_em": data.get("criado_em"),
             }
@@ -739,6 +935,10 @@ def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
             data = json.loads(nc_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        resumo_sub_nc = data.get("resumo_subpastas")
+        if not isinstance(resumo_sub_nc, list):
+            eps_raw = data.get("episodios")
+            resumo_sub_nc = _gerar_resumo_subpastas(eps_raw) if isinstance(eps_raw, list) and eps_raw else []
         registros.append(
             {
                 "nome": nc_path.name[: -len(".nao_compensou.json")],
@@ -749,6 +949,7 @@ def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
                 "ganho_tar_percent": 0.0,
                 "motivo": data.get("motivo_nao_compensou") or "",
                 "resumo_episodios": data.get("resumo_episodios") or {},
+                "resumo_subpastas": resumo_sub_nc,
                 "avisos_nao_compensou": data.get("avisos_nao_compensou") or [],
                 "atualizado_em": data.get("avaliado_em"),
             }
@@ -806,6 +1007,29 @@ def atualizar_relatorio_consolidado(dir_saida: Path) -> tuple[Path, Path]:
             f"| {reg['nome']} | `{reg['status']}` | {format_bytes(reg['tar_original_bytes'])} | "
             f"{reenc_str} | {ganho_str} | {pct_str} | {ep_txt} |"
         )
+
+    tars_com_subpastas = [
+        reg
+        for reg in registros
+        if any(s.get("subpasta") != "." for s in (reg.get("resumo_subpastas") or []))
+    ]
+    if tars_com_subpastas:
+        linhas.extend(["", "## Detalhamento por Subpasta", ""])
+        for reg in tars_com_subpastas:
+            linhas.append(f"### {reg['nome']} (`{reg['status']}`)")
+            linhas.append("")
+            linhas.append("| Subpasta | Episódios (AV1 / Mantidos) | Original | Final | Ganho | % Ganho |")
+            linhas.append("| --- | --- | ---: | ---: | ---: | ---: |")
+            for sub in reg.get("resumo_subpastas") or []:
+                label_sub = "(raiz)" if sub.get("subpasta") == "." else str(sub.get("subpasta"))
+                ep_sub = f"{sub.get('video_av1', 0)} AV1 / {sub.get('video_copiado_ou_mantido', 0)} mantidos"
+                linhas.append(
+                    f"| {label_sub} | {ep_sub} | {format_bytes(int(sub.get('original_bytes', 0)))} | "
+                    f"{format_bytes(int(sub.get('final_bytes', 0)))} | "
+                    f"{format_bytes(int(sub.get('ganho_bytes', 0)))} | "
+                    f"{float(sub.get('ganho_percent', 0.0)):.2f}% |"
+                )
+            linhas.append("")
 
     linhas.extend(["", "## Avisos — Itens que Não Compensaram Reencodar e Motivos", ""])
     tem_aviso = False
@@ -893,9 +1117,10 @@ def processar_tar_anime(
 
         videos: list[tuple[Path, Path]] = []
         nao_videos: list[tuple[Path, Path]] = []
-        for root, _dirs, files in os.walk(pasta_raiz):
+        for root, dirs, files in os.walk(pasta_raiz):
+            dirs.sort(key=str.lower)
             root_path = Path(root)
-            for fname in sorted(files):
+            for fname in sorted(files, key=str.lower):
                 fpath = root_path / fname
                 rel = fpath.relative_to(pasta_raiz)
                 if is_video_file(fpath):
@@ -903,12 +1128,19 @@ def processar_tar_anime(
                 else:
                     nao_videos.append((fpath, rel))
 
-        videos.sort(key=lambda item: str(item[1]).lower())
+        videos.sort(key=lambda item: item[1].as_posix().lower())
         bytes_nao_videos = sum(p.stat().st_size for p, _ in nao_videos)
+        subpastas_unicas = sorted(
+            {_subpasta_de_caminho_relativo(rel.as_posix()) for _, rel in videos},
+            key=lambda s: (0, "") if s == "." else (1, s.lower()),
+        )
+        tem_subpastas = any(s != "." for s in subpastas_unicas)
+        sub_txt = f" em {len(subpastas_unicas)} pasta(s)/subpasta(s)" if tem_subpastas else ""
         log.info(
-            "Conteúdo de '%s': %d vídeo(s) + %d arquivo(s) auxiliar(es) (%s).",
+            "Conteúdo de '%s': %d vídeo(s)%s + %d arquivo(s) auxiliar(es) (%s).",
             nome_base,
             len(videos),
+            sub_txt,
             len(nao_videos),
             format_bytes(bytes_nao_videos),
         )
@@ -923,6 +1155,7 @@ def processar_tar_anime(
                 "tar_original_bytes": tar_orig_bytes,
                 "motivo_nao_compensou": motivo,
                 "resumo_episodios": {"total": 0, "video_av1": 0, "video_copiado_ou_mantido": 0},
+                "resumo_subpastas": [],
                 "avisos_nao_compensou": [motivo],
                 "episodios": [],
                 "avaliado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -939,42 +1172,73 @@ def processar_tar_anime(
                 avisos=[motivo],
             )
 
+        rel_saida_map = _planejar_caminhos_saida(videos)
         episodios_reports: list[dict[str, Any]] = []
-        checkpoint_refs: list[tuple[Path, str, str]] = []  # (bin_gpg, sha256, rel_saida)
+        checkpoint_refs: list[tuple[Path, Path, str, str]] = []  # (bin_gpg, meta_ep, sha256, rel_saida)
 
-        # Raio-X rápido do anime antes de iniciar o reencode (duração, codecs, checkpoints e estimativa).
+        # Raio-X rápido do anime antes de iniciar o reencode (por subpasta, duração, codecs e checkpoints).
+        # Valida checkpoints por metadados/tamanho (0 GB lidos do Drive) e faz ffprobe apenas dos pendentes.
+        checkpoints_cache: dict[Path, tuple[Path, Path, dict[str, Any]]] = {}
+        episodios_pendentes_specs: list[tuple[float, int]] = []
+        peso_por_rel: dict[Path, float] = {}
         total_duracao_restante = 0.0
-        alturas: list[int] = []
         codecs_video_ctr: Counter[str] = Counter()
         codecs_audio_ctr: Counter[str] = Counter()
-        ja_no_checkpoint = 0
+        subpastas_stats: dict[str, dict[str, Any]] = {
+            sub: {
+                "total": 0,
+                "ck": 0,
+                "duracao_restante": 0.0,
+                "codecs_v": Counter(),
+            }
+            for sub in subpastas_unicas
+        }
 
         for video_path, rel_origem in videos:
-            tem_ck = _carregar_checkpoint_episodio(checkpoint_anime, rel_origem) is not None
-            if tem_ck:
-                ja_no_checkpoint += 1
+            sub = _subpasta_de_caminho_relativo(rel_origem.as_posix())
+            st_sub = subpastas_stats[sub]
+            st_sub["total"] += 1
+
+            ck_loaded = _carregar_checkpoint_episodio(checkpoint_anime, rel_origem, verificar_sha256=False)
+            if ck_loaded is not None:
+                checkpoints_cache[rel_origem] = ck_loaded
+                st_sub["ck"] += 1
+                rep_ck = ck_loaded[2].get("report") or {}
+                c_antes = rep_ck.get("codec_video_antes")
+                if isinstance(c_antes, str) and c_antes:
+                    codecs_video_ctr[c_antes] += 1
+                    st_sub["codecs_v"][c_antes] += 1
+                continue
+
+            dur_ep = 0.0
+            alt_ep = 1080
             try:
                 info = probe_fn(video_path)
                 if info.primary_video:
                     pv = info.primary_video
                     v_label = f"{pv.codec_name} {pv.height}p" if pv.height else pv.codec_name
                     codecs_video_ctr[v_label] += 1
+                    st_sub["codecs_v"][v_label] += 1
                     if pv.height:
-                        alturas.append(pv.height)
+                        alt_ep = pv.height
                 for a in info.audio_streams:
                     codecs_audio_ctr[f"{a.codec_name} {a.channels}ch"] += 1
-                if not tem_ck and info.duration_sec:
-                    total_duracao_restante += info.duration_sec
+                if info.duration_sec:
+                    dur_ep = info.duration_sec
+                    total_duracao_restante += dur_ep
+                    st_sub["duracao_restante"] += dur_ep
             except Exception:
                 pass
 
+            if dur_ep > 0:
+                episodios_pendentes_specs.append((dur_ep, alt_ep))
+                peso_por_rel[rel_origem] = dur_ep * _res_factor_para_altura(alt_ep)
+
+        ja_no_checkpoint = len(checkpoints_cache)
         eps_restantes_init = len(videos) - ja_no_checkpoint
-        altura_media = int(sum(alturas) / len(alturas)) if alturas else 1080
         cpu_count = os.cpu_count() or 1
-        est_min, est_max = estimar_tempo_reencode_segundos(
-            total_duracao_restante,
-            eps_restantes_init,
-            altura_media=altura_media,
+        est_min, est_max = estimar_tempo_episodios_segundos(
+            episodios_pendentes_specs,
             preset=config.preset,
             cpu_count=cpu_count,
         )
@@ -989,6 +1253,31 @@ def processar_tar_anime(
             ja_no_checkpoint,
             eps_restantes_init,
         )
+        if tem_subpastas:
+            log.info("  Subpastas (%d):", len(subpastas_unicas))
+            for sub in subpastas_unicas:
+                st_sub = subpastas_stats[sub]
+                label_sub = "(raiz)" if sub == "." else sub
+                pendentes_sub = st_sub["total"] - st_sub["ck"]
+                codecs_txt = (
+                    ", ".join(f"{k} x{v}" for k, v in st_sub["codecs_v"].items())
+                    if st_sub["codecs_v"]
+                    else "—"
+                )
+                dur_txt = (
+                    f" | {format_duration_human(st_sub['duracao_restante'])} restantes"
+                    if st_sub["duracao_restante"] > 0
+                    else ""
+                )
+                log.info(
+                    "    - %s: %d vídeo(s) (%d ck / %d pendentes%s) [%s]",
+                    label_sub,
+                    st_sub["total"],
+                    st_sub["ck"],
+                    pendentes_sub,
+                    dur_txt,
+                    codecs_txt,
+                )
         if eps_restantes_init > 0 and total_duracao_restante > 0:
             log.info(
                 "  Duração restante  : %s de vídeo | Estimativa inicial (%d vCPUs, preset %d): ~%s a %s",
@@ -998,29 +1287,41 @@ def processar_tar_anime(
                 format_duration_human(est_min),
                 format_duration_human(est_max),
             )
-            log.info("  (A estimativa se recalibra automaticamente com o ritmo real após o 1º episódio.)")
+            log.info("  (A estimativa se recalibra automaticamente com o ritmo real ponderado após o 1º episódio.)")
 
         tempos_reais_ep: list[float] = []
+        tempo_ponderado_acum = 0.0
+        peso_concluido_acum = 0.0
+        peso_restante_total = sum(peso_por_rel.values())
+        eps_pendentes_faltando = eps_restantes_init
 
         for idx, (video_path, rel_origem) in enumerate(videos, start=1):
-            log.info("  [%d/%d] Episódio: %s", idx, len(videos), rel_origem)
+            rel_origem_str = rel_origem.as_posix()
+            log.info("  [%d/%d] Episódio: %s", idx, len(videos), rel_origem_str)
             ep_key = _checkpoint_key(rel_origem)
-            ck_loaded = _carregar_checkpoint_episodio(checkpoint_anime, rel_origem)
+            ck_loaded = checkpoints_cache.get(rel_origem)
 
             if ck_loaded is not None:
-                bin_path, payload = ck_loaded
+                bin_path, meta_ck_path, payload = ck_loaded
                 ep_report_dict = payload["report"]
                 log.info(
                     "  [%d/%d] RETOMADO DO CHECKPOINT: %s (economia: %s | %.2f%%)",
                     idx,
                     len(videos),
-                    rel_origem,
+                    rel_origem_str,
                     format_bytes(int(ep_report_dict["ganho_bytes"])),
                     float(ep_report_dict["ganho_percent"]),
                 )
+                # Libera imediatamente o vídeo original extraído (já existe salvo no checkpoint).
+                video_path.unlink(missing_ok=True)
                 episodios_reports.append(ep_report_dict)
                 checkpoint_refs.append(
-                    (bin_path, str(payload["checkpoint_sha256"]), str(ep_report_dict["arquivo_relativo_saida"]))
+                    (
+                        bin_path,
+                        meta_ck_path,
+                        str(payload["checkpoint_sha256"]),
+                        str(ep_report_dict["arquivo_relativo_saida"]),
+                    )
                 )
                 continue
 
@@ -1032,6 +1333,7 @@ def processar_tar_anime(
                 output_dir=ep_out_dir,
                 temp_dir=encode_tmp_dir / f"{ep_key}_tmp",
                 config=config,
+                rel_saida_override=rel_saida_map[rel_origem],
                 logger=log,
                 ab_av1_runner=ab_av1_runner,
                 ffmpeg_runner=ffmpeg_runner,
@@ -1047,31 +1349,49 @@ def processar_tar_anime(
             _atomic_write_json(
                 ck_meta_path,
                 {
-                    "arquivo_relativo_origem": str(rel_origem),
+                    "arquivo_relativo_origem": rel_origem_str,
                     "checkpoint_sha256": ck_sha,
                     "checkpoint_size_bytes": ck_size,
                     "report": ep_report_dict,
                 },
             )
 
-            # Libera imediatamente o arquivo temporário do disco do Colab.
+            # Libera imediatamente os temporários e o vídeo original extraído do disco do Colab.
             shutil.rmtree(ep_out_dir, ignore_errors=True)
             shutil.rmtree(encode_tmp_dir / f"{ep_key}_tmp", ignore_errors=True)
+            video_path.unlink(missing_ok=True)
 
             duracao_ep_real = time.monotonic() - t_ep_inicio
             tempos_reais_ep.append(duracao_ep_real)
-            faltam = len(videos) - idx
+            eps_pendentes_faltando = max(0, eps_pendentes_faltando - 1)
+
+            peso_ep = peso_por_rel.get(rel_origem, 0.0)
+            if peso_ep > 0:
+                tempo_ponderado_acum += duracao_ep_real
+                peso_concluido_acum += peso_ep
+                peso_restante_total = max(0.0, peso_restante_total - peso_ep)
+
             eta_info = ""
-            if faltam > 0:
-                media_ep = sum(tempos_reais_ep) / len(tempos_reais_ep)
-                eta_info = f" | ritmo real: ~{format_duration_human(media_ep)}/ep -> faltam {faltam} ep(s) (~{format_duration_human(media_ep * faltam)})"
+            if eps_pendentes_faltando > 0:
+                if peso_concluido_acum > 0 and peso_restante_total > 0:
+                    eta_seg = (tempo_ponderado_acum / peso_concluido_acum) * peso_restante_total
+                    eta_info = (
+                        f" | faltam {eps_pendentes_faltando} ep(s) "
+                        f"(~{format_duration_human(eta_seg)} ponderado)"
+                    )
+                else:
+                    media_ep = sum(tempos_reais_ep) / len(tempos_reais_ep)
+                    eta_info = (
+                        f" | ritmo real: ~{format_duration_human(media_ep)}/ep -> "
+                        f"faltam {eps_pendentes_faltando} ep(s) (~{format_duration_human(media_ep * eps_pendentes_faltando)})"
+                    )
 
             log.info(
                 "  [%d/%d] Checkpoint salvo (%s): %s (%s -> %s | ganho: %s / %.2f%%)%s",
                 idx,
                 len(videos),
                 format_duration_human(duracao_ep_real),
-                rel_origem.name,
+                rel_origem_str,
                 format_bytes(ep_report.tamanho_original_bytes),
                 format_bytes(ep_report.tamanho_final_bytes),
                 format_bytes(ep_report.ganho_bytes),
@@ -1079,9 +1399,9 @@ def processar_tar_anime(
                 eta_info,
             )
             episodios_reports.append(ep_report_dict)
-            checkpoint_refs.append((ck_bin_path, ck_sha, ep_report.arquivo_relativo_saida))
+            checkpoint_refs.append((ck_bin_path, ck_meta_path, ck_sha, ep_report.arquivo_relativo_saida))
 
-        # Consolida métricas e avisos do anime inteiro.
+        # Consolida métricas e avisos do anime inteiro (e por subpasta).
         bytes_videos_orig = sum(int(ep["tamanho_original_bytes"]) for ep in episodios_reports)
         bytes_videos_final = sum(int(ep["tamanho_final_bytes"]) for ep in episodios_reports)
         total_conteudo_orig = bytes_videos_orig + bytes_nao_videos
@@ -1114,6 +1434,7 @@ def processar_tar_anime(
             "video_copiado_ou_mantido": len(episodios_reports) - video_av1_count,
             "nao_compensaram": len(nao_compensaram_eps),
         }
+        resumo_subpastas = _gerar_resumo_subpastas(episodios_reports)
 
         motivo_tar_nc: str | None = None
         if reencodados_count == 0:
@@ -1142,6 +1463,7 @@ def processar_tar_anime(
                 "ganho_conteudo_percent": ganho_conteudo_pct,
                 "motivo_nao_compensou": motivo_tar_nc,
                 "resumo_episodios": resumo_episodios,
+                "resumo_subpastas": resumo_subpastas,
                 "avisos_nao_compensou": avisos_consolidados,
                 "episodios": episodios_reports,
                 "avaliado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1158,22 +1480,26 @@ def processar_tar_anime(
                 avisos=avisos_consolidados,
             )
 
-        # Remonta a pasta final a partir dos checkpoints criptografados + arquivos auxiliares.
+        # Remonta a pasta final: copia auxiliares, remove origem/ para liberar disco e só então descriptografa checkpoints.
         pasta_montagem = montagem_dir / pasta_raiz.name
         pasta_montagem.mkdir(parents=True, exist_ok=True)
 
         for src_aux, rel_aux in nao_videos:
             dst_aux = pasta_montagem / rel_aux
             dst_aux.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_aux, dst_aux)
+            shutil.copy2(src_aux, dst_aux, follow_symlinks=False)
 
-        for bin_gpg, expected_sha, rel_saida_str in checkpoint_refs:
+        shutil.rmtree(extracao_dir, ignore_errors=True)
+
+        for bin_gpg, meta_ck_path, expected_sha, rel_saida_str in checkpoint_refs:
             dst_ep = pasta_montagem / rel_saida_str
             descriptografar_arquivo_de_checkpoint(
                 bin_gpg,
                 dst_ep,
                 passphrase,
                 expected_sha256=expected_sha,
+                meta_checkpoint_path=meta_ck_path,
+                remover_se_corrompido=True,
             )
 
         log.info("Empacotando e criptografando resultado final em '%s'...", destino_gpg.name)
@@ -1205,6 +1531,7 @@ def processar_tar_anime(
                 "ganho_tar_percent": ganho_tar_pct,
                 "motivo_nao_compensou": motivo_final,
                 "resumo_episodios": resumo_episodios,
+                "resumo_subpastas": resumo_subpastas,
                 "avisos_nao_compensou": avisos_consolidados,
                 "episodios": episodios_reports,
                 "avaliado_em": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1256,6 +1583,7 @@ def processar_tar_anime(
                     "min_tar_saving_percent": config.min_tar_saving_percent,
                 },
                 "resumo_episodios": resumo_episodios,
+                "resumo_subpastas": resumo_subpastas,
                 "avisos_nao_compensou": avisos_consolidados,
                 "episodios": episodios_reports,
             },

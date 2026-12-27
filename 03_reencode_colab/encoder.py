@@ -535,6 +535,7 @@ def processar_episodio(
     temp_dir: Path,
     config: EncodeConfig,
     *,
+    rel_saida_override: Path | None = None,
     logger: logging.Logger | None = None,
     ab_av1_runner: Callable[[Path, EncodeConfig, Path], AbAv1SearchResult] = run_ab_av1_crf_search,
     ffmpeg_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
@@ -546,14 +547,15 @@ def processar_episodio(
     retorna o próprio input_path com nao_compensou=True e o motivo detalhado.
     """
     log = logger or logging.getLogger("reencoding_animes.encoder")
+    rel_origem_str = rel_origem.as_posix()
     orig_info = probe_fn(input_path)
     primary_video = orig_info.primary_video
 
     if primary_video is None:
         motivo = "Arquivo não possui faixa de vídeo válida; mantido original."
         report = EpisodeReport(
-            arquivo_relativo_origem=str(rel_origem),
-            arquivo_relativo_saida=str(rel_origem),
+            arquivo_relativo_origem=rel_origem_str,
+            arquivo_relativo_saida=rel_origem_str,
             tamanho_original_bytes=orig_info.file_size_bytes,
             tamanho_final_bytes=orig_info.file_size_bytes,
             ganho_bytes=0,
@@ -587,11 +589,11 @@ def processar_episodio(
     if primary_video.codec_name == "av1":
         motivo_video_skip = "Vídeo já está em AV1; reencode de vídeo pulado."
         avisos.append(motivo_video_skip)
-        log.info("  %s: %s", rel_origem.name, motivo_video_skip)
+        log.info("  %s: %s", rel_origem_str, motivo_video_skip)
     else:
         log.info(
             "  %s: executando ab-av1 (preset=%d, min-vmaf=%g, max-size=%g%%)...",
-            rel_origem.name,
+            rel_origem_str,
             config.preset,
             config.min_vmaf,
             config.max_encoded_percent,
@@ -601,7 +603,7 @@ def processar_episodio(
             encode_video_av1 = True
             log.info(
                 "  %s: ab-av1 escolheu CRF=%g (VMAF=%.2f, estimado=%s%%)",
-                rel_origem.name,
+                rel_origem_str,
                 ab_result.crf,
                 ab_result.vmaf or 0.0,
                 f"{ab_result.predicted_percent:.1f}" if ab_result.predicted_percent is not None else "?",
@@ -612,16 +614,16 @@ def processar_episodio(
                 or "ab-av1 não encontrou CRF adequado; vídeo mantido por cópia."
             )
             avisos.append(f"Vídeo não reencodado: {motivo_video_skip}")
-            log.warning("  %s: %s (mantendo vídeo original, avaliando áudio)", rel_origem.name, motivo_video_skip)
+            log.warning("  %s: %s (mantendo vídeo original, avaliando áudio)", rel_origem_str, motivo_video_skip)
 
     tem_audio_para_converter = any(p.acao == "opus" for p in audio_plans)
 
     if not encode_video_av1 and not tem_audio_para_converter:
         motivo = motivo_video_skip or "Vídeo e áudio já estão no formato alvo; nada a converter."
-        log.warning("  %s: NÃO COMPENSOU — %s", rel_origem.name, motivo)
+        log.warning("  %s: NÃO COMPENSOU — %s", rel_origem_str, motivo)
         report = EpisodeReport(
-            arquivo_relativo_origem=str(rel_origem),
-            arquivo_relativo_saida=str(rel_origem),
+            arquivo_relativo_origem=rel_origem_str,
+            arquivo_relativo_saida=rel_origem_str,
             tamanho_original_bytes=orig_info.file_size_bytes,
             tamanho_final_bytes=orig_info.file_size_bytes,
             ganho_bytes=0,
@@ -643,7 +645,8 @@ def processar_episodio(
         return input_path, report
 
     # Saída sempre em MKV para preservar legendas ASS/fontes/capítulos + Opus + AV1.
-    rel_saida = rel_origem.with_suffix(".mkv")
+    rel_saida = rel_saida_override if rel_saida_override is not None else rel_origem.with_suffix(".mkv")
+    rel_saida_str = rel_saida.as_posix()
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / rel_saida.name
     if output_path.resolve() == input_path.resolve():
@@ -664,18 +667,18 @@ def processar_episodio(
     else:
         proc = _run_ffmpeg_with_progress(
             ffmpeg_cmd,
-            ep_name=rel_origem.name,
+            ep_name=rel_origem_str,
             duration_sec=orig_info.duration_sec,
             logger=log,
         )
     if proc.returncode != 0:
         output_path.unlink(missing_ok=True)
         stderr = (proc.stderr or "").strip() or "sem detalhes"
-        raise RuntimeError(f"ffmpeg falhou ao processar '{rel_origem}': {stderr}")
+        raise RuntimeError(f"ffmpeg falhou ao processar '{rel_origem_str}': {stderr}")
 
     if not output_path.is_file() or output_path.stat().st_size == 0:
         output_path.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg gerou arquivo ausente ou vazio para '{rel_origem}'.")
+        raise RuntimeError(f"ffmpeg gerou arquivo ausente ou vazio para '{rel_origem_str}'.")
 
     final_info = probe_fn(output_path)
     if final_info.primary_video is None:
@@ -696,10 +699,10 @@ def processar_episodio(
             + (f"Detalhe vídeo: {motivo_video_skip}" if motivo_video_skip else "Original mantido.")
         )
         avisos.append(motivo)
-        log.warning("  %s: NÃO COMPENSOU — %s", rel_origem.name, motivo)
+        log.warning("  %s: NÃO COMPENSOU — %s", rel_origem_str, motivo)
         report = EpisodeReport(
-            arquivo_relativo_origem=str(rel_origem),
-            arquivo_relativo_saida=str(rel_origem),
+            arquivo_relativo_origem=rel_origem_str,
+            arquivo_relativo_saida=rel_origem_str,
             tamanho_original_bytes=tamanho_antes,
             tamanho_final_bytes=tamanho_antes,
             ganho_bytes=0,
@@ -724,8 +727,8 @@ def processar_episodio(
     acao_video = "av1" if encode_video_av1 else "copy"
     avaliacao_audio = _avaliar_audio(orig_info, final_info, audio_plans, usou_original=False)
     report = EpisodeReport(
-        arquivo_relativo_origem=str(rel_origem),
-        arquivo_relativo_saida=str(rel_saida),
+        arquivo_relativo_origem=rel_origem_str,
+        arquivo_relativo_saida=rel_saida_str,
         tamanho_original_bytes=tamanho_antes,
         tamanho_final_bytes=tamanho_depois,
         ganho_bytes=ganho_bytes,

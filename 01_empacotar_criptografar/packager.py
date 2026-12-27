@@ -14,6 +14,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import IO
 
@@ -87,6 +88,22 @@ def verificar_dependencias_cli() -> None:
         raise RuntimeError(
             f"Dependência(s) externa(s) não encontrada(s) no PATH: {', '.join(faltando)}."
         )
+
+
+@lru_cache(maxsize=1)
+def _suporta_tar_sort_name() -> bool:
+    """Verifica se o binário 'tar' disponível suporta --sort=name (GNU tar >= 1.28)."""
+    try:
+        proc = subprocess.run(
+            ["tar", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return "--sort=" in (proc.stdout + proc.stderr)
+    except OSError:
+        return False
 
 
 def _calcular_estatisticas_pasta(pasta: Path) -> tuple[int, int]:
@@ -211,14 +228,18 @@ def _empacotar_e_criptografar_pasta(
     tamanho_criptografado = 0
 
     try:
-        tar_cmd = [
-            "tar",
-            "-C",
-            str(origem.parent),
-            "-cf",
-            "-",
-            origem.name,
-        ]
+        tar_cmd = ["tar"]
+        if _suporta_tar_sort_name():
+            tar_cmd.append("--sort=name")
+        tar_cmd.extend(
+            [
+                "-C",
+                str(origem.parent),
+                "-cf",
+                "-",
+                origem.name,
+            ]
+        )
         gpg_cmd = [
             "gpg",
             "--batch",

@@ -5,7 +5,7 @@ Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, ex
 ## Como funciona por `.tar.gpg`
 
 1. **Idempotência**: pula automaticamente animes já presentes em `Animes/reencodados/<Anime>.tar.gpg` + `.meta.json`, ou já marcados em `<Anime>.nao_compensou.json` (use `--force` para reprocessar). `Animes/original` nunca é alterado.
-2. **Descriptografia em streaming e diagnóstico inicial**: extrai o `.tar.gpg` direto para o disco local rápido (`/content/work_reencode`) usando a senha `ANIME_CRYPTO_PASSPHRASE` do `.env`, exibe resumo do ambiente (CPU, RAM, GPU, espaço livre), faz um raio-X do anime (codecs de vídeo/áudio, episódios já no checkpoint e estimativa inicial de tempo recalibrada a cada episódio) e mostra o progresso em tempo real do `ab-av1` e do `ffmpeg` (percentual, velocidade e tempo restante).
+2. **Descriptografia em streaming e diagnóstico inicial**: extrai o `.tar.gpg` direto para o disco local rápido (`/content/work_reencode`) usando a senha `ANIME_CRYPTO_PASSPHRASE` do `.env`, percorre recursivamente todas as subpastas (preservando a hierarquia completa no `.tar.gpg` final e evitando colisões de saída na mesma subpasta), exibe resumo do ambiente (CPU, RAM, GPU, espaço livre), faz um raio-X agrupado por subpasta (codecs, resoluções, checkpoints e estimativa de tempo ponderada por duração × resolução) e mostra o progresso em tempo real do `ab-av1` e do `ffmpeg`.
 3. **Decisão por episódio (`encoder.py`)**:
    - **Vídeo**:
      - Se já for AV1, pula o reencode de vídeo e registra aviso.
@@ -16,14 +16,14 @@ Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, ex
      - Converte cada faixa para **Opus 160k** (mono/stereo <= 2 canais) ou **Opus 256k** (5.1+ / > 2 canais); faixas que já estiverem em Opus <= alvo são copiadas sem perda.
      - Avalia cada faixa de áudio (antes vs depois: codec, canais, bitrate, tamanho estimado) e alerta caso ocorra transcode *lossy → lossy* com bitrate original inferior ao alvo.
    - **Proteção contra aumento de tamanho**: se o episódio resultante ficar maior ou igual ao original, ele é descartado e o arquivo original é mantido com aviso detalhado.
-4. **Checkpoint criptografado por episódio**:
-   - Cada episódio concluído é salvo criptografado (GPG AES-256 `-z 0`) com SHA-256 em `Animes/.checkpoint_reencode/<Anime>/`.
+4. **Checkpoint criptografado por episódio e economia de disco**:
+   - Cada episódio concluído é salvo criptografado (GPG AES-256 `-z 0`) com SHA-256 em `Animes/.checkpoint_reencode/<Anime>/` (chave baseada no caminho relativo completo, sem colisão entre subpastas) e o vídeo original extraído é removido imediatamente de `/content/work_reencode` para reduzir o pico de disco.
    - Nenhum vídeo sem criptografia toca o Google Drive.
-   - Se o Colab desconectar no meio de uma temporada, a próxima sessão retoma automaticamente do próximo episódio.
+   - Se o Colab desconectar no meio de uma coleção grande, a retomada valida checkpoints por metadados/tamanho (sem reler GBs no Drive) e confere o SHA-256 em passagem única durante a remontagem final (limpando automaticamente eventual checkpoint corrompido).
 5. **Decisão final do `.tar` e Relatórios**:
-   - Se o `.tar` inteiro **compensou** (ganho real >= `--min-ganho-percent`, padrão `1.0%`): remonta os episódios do checkpoint + arquivos auxiliares, empacota em `.tar` puro + GPG AES-256, grava atomicamente em `Animes/reencodados/<Anime>.tar.gpg` + `<Anime>.meta.json` (com economia em bytes/GB/%, CRF/VMAF, áudio e avisos) e limpa o checkpoint.
+   - Se o `.tar` inteiro **compensou** (ganho real >= `--min-ganho-percent`, padrão `1.0%`): remonta os episódios do checkpoint + arquivos auxiliares preservando todas as subpastas, empacota em `.tar` puro (`--sort=name`) + GPG AES-256, grava atomicamente em `Animes/reencodados/<Anime>.tar.gpg` + `<Anime>.meta.json` (com economia total e `resumo_subpastas`, CRF/VMAF, áudio e avisos) e limpa o checkpoint.
    - Se o `.tar` inteiro **não compensou**: **não** grava cópia inútil em `reencodados/` — grava `<Anime>.nao_compensou.json` explicando o motivo exato e limpa o checkpoint.
-   - Atualiza `Animes/reencodados/relatorio_reencode.md` e `relatorio_reencode.json` com a tabela de ganhos de todos os `.tar` e a seção de avisos.
+   - Atualiza `Animes/reencodados/relatorio_reencode.md` e `relatorio_reencode.json` com a tabela de ganhos de todos os `.tar`, detalhamento por subpasta (quando houver subpastas) e a seção de avisos.
 
 ## Como usar no Google Colab
 
