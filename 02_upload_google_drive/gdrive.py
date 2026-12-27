@@ -14,7 +14,7 @@ import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import quote
 
 from shared.env import EnvError, get_env_value
@@ -29,6 +29,7 @@ TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
 DEFAULT_ROOT_FOLDER_NAME = "Animes"
 DEFAULT_SUBFOLDER_NAME = "original"
+DEFAULT_REENCODED_SUBFOLDER_NAME = "reencodados"
 DEFAULT_UPLOAD_CHUNK_MB = 8
 DEFAULT_MAX_RETRIES = 6
 
@@ -50,6 +51,7 @@ class DriveConfig:
     subfolder_name: str = DEFAULT_SUBFOLDER_NAME
     upload_chunk_mb: int = DEFAULT_UPLOAD_CHUNK_MB
     max_retries: int = DEFAULT_MAX_RETRIES
+    reencoded_subfolder_name: str = DEFAULT_REENCODED_SUBFOLDER_NAME
 
     @property
     def upload_chunk_bytes(self) -> int:
@@ -89,6 +91,10 @@ def load_drive_config(env_file: Path | None, state_dir: Path) -> DriveConfig:
     client_secret = get_env_value("GOOGLE_CLIENT_SECRET", env_file=env_file) or ""
     root_folder = get_env_value("GDRIVE_ROOT_FOLDER_NAME", env_file=env_file) or DEFAULT_ROOT_FOLDER_NAME
     subfolder = get_env_value("GDRIVE_SUBFOLDER_NAME", env_file=env_file) or DEFAULT_SUBFOLDER_NAME
+    reencoded_subfolder = (
+        get_env_value("GDRIVE_REENCODED_SUBFOLDER_NAME", env_file=env_file)
+        or DEFAULT_REENCODED_SUBFOLDER_NAME
+    )
 
     raw_chunk = get_env_value("UPLOAD_CHUNK_MB", env_file=env_file)
     try:
@@ -114,6 +120,7 @@ def load_drive_config(env_file: Path | None, state_dir: Path) -> DriveConfig:
         subfolder_name=subfolder.strip(),
         upload_chunk_mb=upload_chunk_mb,
         max_retries=max_retries,
+        reencoded_subfolder_name=reencoded_subfolder.strip(),
     )
 
 
@@ -395,6 +402,220 @@ class GoogleDriveClient:
         root_id = self.ensure_folder(self.config.root_folder_name, parent_id=None)
         sub_id = self.ensure_folder(self.config.subfolder_name, parent_id=root_id)
         return root_id, sub_id
+
+    def list_items_in_folder(
+        self,
+        parent_id: str,
+        mime_type: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Lista todos os itens (não removidos) dentro de uma pasta do Google Drive."""
+        clauses = ["trashed = false", f"'{self._escape_q(parent_id)}' in parents"]
+        if mime_type:
+            clauses.append(f"mimeType = '{self._escape_q(mime_type)}'")
+        query = " and ".join(clauses)
+
+        items: list[dict[str, object]] = []
+        page_token: str | None = None
+        while True:
+            params: dict[str, str] = {
+                "q": query,
+                "fields": "nextPageToken,files(id,name,mimeType,size,md5Checksum,modifiedTime)",
+                "pageSize": "1000",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            data = self._request_json("GET", f"{DRIVE_API_BASE}/files", params=params)
+            batch = data.get("files") or []
+            if isinstance(batch, list):
+                items.extend(batch)
+            next_token = data.get("nextPageToken")
+            if not next_token:
+                break
+            page_token = str(next_token)
+        return items
+
+    def find_folder_path(self, folder_names: list[str]) -> str | None:
+        """Resolve um caminho de pastas a partir da raiz ('root') sem criar pastas."""
+        parent_id: str | None = None
+        for name in folder_names:
+            clean = name.strip()
+            if not clean:
+                continue
+            found = self.find_item_in_folder(clean, parent_id, mime_type=FOLDER_MIME)
+            if found is None:
+                return None
+            parent_id = str(found["id"])
+        return parent_id
+
+    def download_bytes(self, file_id: str, *, timeout: int = 60) -> bytes:
+        """Baixa um arquivo pequeno (ex.: .meta.json) inteiro para memória."""
+        url = f"{DRIVE_API_BASE}/files/{quote(file_id)}"
+        params = {"alt": "media", "supportsAllDrives": "true"}
+        last_exc: Exception | None = None
+
+        for attempt in range(self.config.max_retries):
+            try:
+                resp = self._session.request(
+                    "GET",
+                    url,
+                    params=params,
+                    headers=self._auth_headers(),
+                    timeout=timeout,
+                )
+                if resp.status_code == 401:
+                    self._refresh_token()
+                    continue
+                if resp.status_code in TRANSIENT_HTTP_CODES:
+                    logger.warning(
+                        "Resposta HTTP %d ao baixar '%s': %s",
+                        resp.status_code,
+                        file_id,
+                        resp.text[:300],
+                    )
+                    self._sleep_backoff(attempt)
+                    continue
+                if resp.status_code >= 400:
+                    raise DriveUploadError(
+                        f"Erro Google Drive API HTTP {resp.status_code} ao baixar '{file_id}': "
+                        f"{resp.text[:500]}"
+                    )
+                return bytes(resp.content)
+            except self._request_exc as exc:
+                last_exc = exc
+                logger.warning("Erro de rede ao baixar '%s': %s", file_id, exc)
+                self._sleep_backoff(attempt)
+
+        raise DriveUploadError(
+            f"Falha persistente após {self.config.max_retries} tentativas ao baixar '{file_id}': {last_exc}"
+        )
+
+    def iter_download_chunks(
+        self,
+        file_id: str,
+        *,
+        total_size: int | None = None,
+        chunk_size: int = 256 * 1024,
+        stop_event: Any = None,
+        timeout: tuple[int, int] = (30, 120),
+    ) -> Iterator[bytes]:
+        """Faz streaming de um arquivo do Google Drive com retomada automática via HTTP Range."""
+        url = f"{DRIVE_API_BASE}/files/{quote(file_id)}"
+        params = {"alt": "media", "supportsAllDrives": "true"}
+        offset = 0
+        consecutive_failures = 0
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return
+            if total_size is not None and offset >= total_size:
+                return
+
+            extra_headers = {"Range": f"bytes={offset}-"} if offset > 0 else None
+            resp = None
+            try:
+                resp = self._session.request(
+                    "GET",
+                    url,
+                    params=params,
+                    headers=self._auth_headers(extra_headers),
+                    stream=True,
+                    timeout=timeout,
+                )
+
+                if resp.status_code == 401:
+                    resp.close()
+                    self._refresh_token()
+                    continue
+
+                if resp.status_code == 416 and offset > 0:
+                    resp.close()
+                    return
+
+                if resp.status_code in TRANSIENT_HTTP_CODES:
+                    snippet = resp.text[:300]
+                    resp.close()
+                    consecutive_failures += 1
+                    logger.warning(
+                        "HTTP %d temporário no download de '%s' (offset=%d): %s",
+                        resp.status_code,
+                        file_id,
+                        offset,
+                        snippet,
+                    )
+                    if consecutive_failures >= self.config.max_retries:
+                        raise DriveUploadError(
+                            f"Erro persistente HTTP {resp.status_code} ao baixar '{file_id}': {snippet}"
+                        )
+                    self._sleep_backoff(consecutive_failures - 1)
+                    continue
+
+                if resp.status_code >= 400:
+                    snippet = resp.text[:500]
+                    resp.close()
+                    raise DriveUploadError(
+                        f"Erro definitivo HTTP {resp.status_code} ao baixar '{file_id}': {snippet}"
+                    )
+
+                to_skip = offset if (offset > 0 and resp.status_code == 200) else 0
+                try:
+                    for chunk in resp.iter_content(chunk_size=chunk_size):
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        if not chunk:
+                            continue
+                        if to_skip > 0:
+                            if len(chunk) <= to_skip:
+                                to_skip -= len(chunk)
+                                continue
+                            chunk = chunk[to_skip:]
+                            to_skip = 0
+                        offset += len(chunk)
+                        consecutive_failures = 0
+                        yield chunk
+                finally:
+                    resp.close()
+
+                if stop_event is not None and stop_event.is_set():
+                    return
+                if total_size is None or offset >= total_size:
+                    return
+
+                # Conexão encerrou antes do tamanho esperado: retoma do byte exato.
+                consecutive_failures += 1
+                logger.warning(
+                    "Conexão encerrada prematuramente em '%s' (%d / %d bytes); retomando...",
+                    file_id,
+                    offset,
+                    total_size,
+                )
+                if consecutive_failures >= self.config.max_retries:
+                    raise DriveUploadError(
+                        f"Download incompleto de '{file_id}': {offset} de {total_size} bytes."
+                    )
+                self._sleep_backoff(consecutive_failures - 1)
+
+            except self._request_exc as exc:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                if stop_event is not None and stop_event.is_set():
+                    return
+                consecutive_failures += 1
+                logger.warning(
+                    "Erro de rede durante download de '%s' (offset=%d): %s",
+                    file_id,
+                    offset,
+                    exc,
+                )
+                if consecutive_failures >= self.config.max_retries:
+                    raise DriveUploadError(
+                        f"Falha persistente de rede ao baixar '{file_id}': {exc}"
+                    ) from exc
+                self._sleep_backoff(consecutive_failures - 1)
 
     def verify_file_intact(
         self,

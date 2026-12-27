@@ -5,7 +5,7 @@ Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, ex
 ## Como funciona por `.tar.gpg`
 
 1. **Idempotência**: pula automaticamente animes já presentes em `Animes/reencodados/<Anime>.tar.gpg` + `.meta.json`, ou já marcados em `<Anime>.nao_compensou.json` (use `--force` para reprocessar). `Animes/original` nunca é alterado.
-2. **Descriptografia em streaming**: extrai o `.tar.gpg` direto para o disco local rápido (`/content/work_reencode`) usando a senha `ANIME_CRYPTO_PASSPHRASE` do `.env`.
+2. **Descriptografia em streaming e diagnóstico inicial**: extrai o `.tar.gpg` direto para o disco local rápido (`/content/work_reencode`) usando a senha `ANIME_CRYPTO_PASSPHRASE` do `.env`, exibe resumo do ambiente (CPU, RAM, GPU, espaço livre), faz um raio-X do anime (codecs de vídeo/áudio, episódios já no checkpoint e estimativa inicial de tempo recalibrada a cada episódio) e mostra o progresso em tempo real do `ab-av1` e do `ffmpeg` (percentual, velocidade e tempo restante).
 3. **Decisão por episódio (`encoder.py`)**:
    - **Vídeo**:
      - Se já for AV1, pula o reencode de vídeo e registra aviso.

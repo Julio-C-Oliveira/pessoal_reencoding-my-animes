@@ -19,6 +19,10 @@ pronto_para_proxima_etapa/
 02_upload_google_drive/state/*
 !02_upload_google_drive/state/.gitkeep
 
+# Animes baixados pelo Módulo 05
+05_download_reencodados/animes_baixados/*
+!05_download_reencodados/animes_baixados/.gitkeep
+
 # Python
 __pycache__/
 *.py[cod]
