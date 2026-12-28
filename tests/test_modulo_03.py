@@ -338,6 +338,8 @@ class TestModulo03Unit(unittest.TestCase):
         sample_cmd = build_sample_encode_command(Path("ref.mkv"), Path("enc.mkv"), 28, cfg)
         self.assertIn("libsvtav1", sample_cmd)
         self.assertIn("yuv420p10le", sample_cmd)
+        self.assertIn("-fps_mode", sample_cmd)
+        self.assertIn("passthrough", sample_cmd)
         self.assertIn("-svtav1-params", sample_cmd)
         self.assertIn("tune=0", sample_cmd)
 

@@ -261,7 +261,20 @@ def extrair_amostras_referencia(
         cmd_copy.extend(["-i", str(input_path)])
         if win.duration_sec is not None:
             cmd_copy.extend(["-t", f"{win.duration_sec:.3f}"])
-        cmd_copy.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy", str(ref_path)])
+        cmd_copy.extend(
+            [
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-c:v",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                str(ref_path),
+            ]
+        )
 
         proc = subprocess.run(cmd_copy, capture_output=True, text=True, check=False)
         if proc.returncode == 0 and ref_path.is_file() and ref_path.stat().st_size >= 1024:
@@ -344,6 +357,8 @@ def build_sample_encode_command(
         "-an",
         "-sn",
         "-dn",
+        "-fps_mode",
+        "passthrough",
         "-c:v",
         "libsvtav1",
         "-preset",
@@ -367,13 +382,17 @@ def build_libvmaf_command(
     model_version: str,
     n_threads: int,
 ) -> list[str]:
-    """Monta comando ffmpeg + libvmaf normalizando timebase/PTS (seguro para VFR)."""
+    """Monta comando ffmpeg + libvmaf sincronizando estritamente por índice de frame N.
+
+    Evita que diferenças de 1ms no arredondamento de PTS do Matroska (ou VFR/Open-GOP)
+    façam o framesync do libvmaf comparar o frame N com o frame N-1.
+    """
     escaped_json = _escape_ffmpeg_filter_path(json_path)
     filtergraph = (
-        "[0:v]settb=AVTB,setpts=PTS-STARTPTS[dist];"
-        "[1:v]settb=AVTB,setpts=PTS-STARTPTS[ref];"
+        "[0:v]settb=1/1000,setpts=N*40[dist];"
+        "[1:v]settb=1/1000,setpts=N*40[ref];"
         f"[dist][ref]libvmaf=model=version={model_version}:pool=harmonic_mean:"
-        f"n_threads={max(1, n_threads)}:log_fmt=json:log_path={escaped_json}"
+        f"n_threads={max(1, n_threads)}:shortest=1:log_fmt=json:log_path={escaped_json}"
     )
     return [
         "ffmpeg",
@@ -566,7 +585,7 @@ def run_native_crf_search(
                     falhou_vmaf = eval_res
                     msg = (
                         f"CRF {mid}: amostra #{sample_idx + 1} falhou "
-                        f"(VMAF harmônico {eval_res.harmonic_mean:.2f} < {config.min_vmaf:g}) "
+                        f"(VMAF harmônico {eval_res.harmonic_mean:.2f} | média {eval_res.mean:.2f} < {config.min_vmaf:g}) "
                         f"— abortando restante ({pos}/{len(refs)})"
                     )
                     log.info("    [crf-search] %s", msg)
