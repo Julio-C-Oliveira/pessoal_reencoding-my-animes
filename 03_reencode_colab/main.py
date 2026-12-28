@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI do Módulo 03: Reencode AV1 (ab-av1 + SVT-AV1 10-bit) + Opus para Google Colab / Linux."""
+"""CLI do Módulo 03: Reencode AV1 (busca nativa VMAF + SVT-AV1 10-bit) + Opus para Google Colab / Linux."""
 
 from __future__ import annotations
 
@@ -33,9 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="03_reencode_colab",
         description=(
             "Lê arquivos .tar.gpg de Animes/original um a um, descriptografa em disco rápido, "
-            "decide CRF por episódio via ab-av1 (SVT-AV1 10-bit), converte áudio para Opus "
-            "(160k stereo / 256k 5.1+), mantém checkpoint criptografado por episódio e salva "
-            "o resultado reempacotado e criptografado em Animes/reencodados."
+            "decide o CRF ideal por episódio via busca nativa (ffmpeg + libsvtav1 + libvmaf "
+            "com piso harmônico por amostra), converte áudio para Opus (160k stereo / 256k 5.1+), "
+            "mantém checkpoint criptografado por episódio e salva o resultado reempacotado e "
+            "criptografado em Animes/reencodados."
         ),
     )
     parser.add_argument(
@@ -83,30 +84,59 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-vmaf",
         type=float,
         default=95.0,
-        help="VMAF mínimo exigido pelo ab-av1 (padrão: 95.0).",
+        help="Piso mínimo de VMAF harmônico exigido em TODAS as amostras (padrão: 95.0).",
     )
     parser.add_argument(
         "--max-encoded-percent",
         type=float,
         default=95.0,
-        help="Tamanho máximo estimado do vídeo em %% do original no ab-av1 (padrão: 95.0).",
+        help="Tamanho máximo estimado do vídeo em %% do original (padrão: 95.0).",
     )
     parser.add_argument(
         "--min-crf",
-        type=float,
-        default=None,
-        help="CRF mínimo opcional para o ab-av1.",
+        type=int,
+        default=14,
+        help="CRF mínimo da busca binária no SVT-AV1 (padrão: 14).",
     )
     parser.add_argument(
         "--max-crf",
-        type=float,
-        default=None,
-        help="CRF máximo opcional para o ab-av1.",
+        type=int,
+        default=35,
+        help="CRF máximo da busca binária no SVT-AV1 (padrão: 35).",
     )
     parser.add_argument(
         "--svt-params",
+        default="tune=0",
+        help="Parâmetros extras do SVT-AV1 separados por ':' (padrão: tune=0; passe '' para desativar).",
+    )
+    parser.add_argument(
+        "--sample-percent",
+        type=float,
+        default=15.0,
+        help="Percentual alvo de cobertura da amostragem VMAF (padrão: 15.0).",
+    )
+    parser.add_argument(
+        "--sample-duration",
+        type=float,
+        default=12.0,
+        help="Duração em segundos de cada amostra de vídeo (padrão: 12.0).",
+    )
+    parser.add_argument(
+        "--min-samples",
+        type=int,
+        default=4,
+        help="Número mínimo de amostras por vídeo longo (padrão: 4).",
+    )
+    parser.add_argument(
+        "--max-samples",
+        type=int,
+        default=36,
+        help="Número máximo de amostras por vídeo longo (padrão: 36).",
+    )
+    parser.add_argument(
+        "--vmaf-model",
         default=None,
-        help="Parâmetros extras do SVT-AV1 separados por ':' (ex.: tune=0:film-grain=8).",
+        help="Modelo libvmaf opcional (padrão: automático vmaf_v0.6.1 / vmaf_4k_v0.6.1).",
     )
     parser.add_argument(
         "--audio-bitrate-stereo",
@@ -190,7 +220,7 @@ def _imprimir_resumo(summary: ReencodeBatchSummary, dry_run: bool, logger) -> No
 def run_cli(
     argv: list[str] | None = None,
     *,
-    ab_av1_runner=None,
+    crf_search_runner=None,
     ffmpeg_runner=None,
     probe_fn=None,
 ) -> int:
@@ -200,6 +230,19 @@ def run_cli(
 
     if not (0 <= args.preset <= 13):
         logger.error("Preset SVT-AV1 inválido (%d). Use um inteiro entre 0 e 13.", args.preset)
+        return 1
+    if not (0 <= args.min_crf <= args.max_crf <= 63):
+        logger.error(
+            "Faixa de CRF inválida (%d..%d). Use inteiros com 0 <= min_crf <= max_crf <= 63.",
+            args.min_crf,
+            args.max_crf,
+        )
+        return 1
+    if args.sample_percent <= 0 or args.sample_duration <= 0:
+        logger.error("Parâmetros de amostragem inválidos: --sample-percent e --sample-duration devem ser > 0.")
+        return 1
+    if args.min_samples < 1 or args.max_samples < args.min_samples:
+        logger.error("Parâmetros inválidos: use 1 <= --min-samples <= --max-samples.")
         return 1
 
     passphrase: str | None = None
@@ -212,13 +255,26 @@ def run_cli(
             logger.error("Erro de credencial: %s", exc)
             return 1
 
+    svt_params_norm = args.svt_params.strip() if isinstance(args.svt_params, str) else None
+    if not svt_params_norm:
+        svt_params_norm = None
+
+    vmaf_model_norm = args.vmaf_model.strip() if isinstance(args.vmaf_model, str) else None
+    if not vmaf_model_norm:
+        vmaf_model_norm = None
+
     config = EncodeConfig(
         preset=args.preset,
         min_vmaf=args.min_vmaf,
         max_encoded_percent=args.max_encoded_percent,
         min_crf=args.min_crf,
         max_crf=args.max_crf,
-        svt_params=args.svt_params,
+        svt_params=svt_params_norm,
+        sample_percent=args.sample_percent,
+        sample_duration_sec=args.sample_duration,
+        min_samples=args.min_samples,
+        max_samples=args.max_samples,
+        vmaf_model=vmaf_model_norm,
         audio_bitrate_stereo_kbps=args.audio_bitrate_stereo,
         audio_bitrate_surround_kbps=args.audio_bitrate_surround,
         min_tar_saving_percent=args.min_ganho_percent,
@@ -246,11 +302,22 @@ def run_cli(
     logger.info("  Entrada (.tar)   : %s", args.dir_entrada)
     logger.info("  Checkpoint       : %s", args.dir_checkpoint)
     logger.info(
-        "  Vídeo            : libsvtav1 10-bit (%s) | preset=%d | VMAF>=%g | max=%g%%",
+        "  Vídeo            : libsvtav1 10-bit (%s) | preset=%d | CRF %d..%d | svt=%s",
         config.pix_fmt,
         config.preset,
+        config.min_crf,
+        config.max_crf,
+        config.svt_params or "padrão",
+    )
+    logger.info(
+        "  Busca VMAF       : piso harmônico pior amostra >= %g | max=%g%% | %g%% (%gs, %d..%d amostras) | modelo=%s",
         config.min_vmaf,
         config.max_encoded_percent,
+        config.sample_percent,
+        config.sample_duration_sec,
+        config.min_samples,
+        config.max_samples,
+        config.vmaf_model or "auto (vmaf_v0.6.1 / 4K)",
     )
     logger.info(
         "  Áudio / Container: Opus %dk (<=2ch) / %dk (5.1+) | MKV (legendas/fontes preservadas)",
@@ -261,8 +328,8 @@ def run_cli(
     logger.info("=" * 60)
 
     kwargs = {}
-    if ab_av1_runner is not None:
-        kwargs["ab_av1_runner"] = ab_av1_runner
+    if crf_search_runner is not None:
+        kwargs["crf_search_runner"] = crf_search_runner
     if ffmpeg_runner is not None:
         kwargs["ffmpeg_runner"] = ffmpeg_runner
     if probe_fn is not None:

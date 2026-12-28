@@ -18,12 +18,20 @@ for entry in (str(REPO_ROOT), str(MOD_03_DIR)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
+from crf_search import (  # noqa: E402
+    CrfSearchResult,
+    SampleEvalResult,
+    SampleReference,
+    build_sample_encode_command,
+    calcular_percentil,
+    parse_libvmaf_json,
+    planejar_amostras,
+    run_native_crf_search,
+    selecionar_modelo_vmaf,
+)
 from encoder import (  # noqa: E402
-    AbAv1SearchResult,
     EncodeConfig,
-    build_ab_av1_command,
     build_ffmpeg_command,
-    parse_ab_av1_output,
     planejar_faixas_audio,
 )
 from media_probe import AudioStreamInfo, probe_media  # noqa: E402
@@ -107,26 +115,181 @@ def _gerar_video_teste_mkv(
 
 
 class TestModulo03Unit(unittest.TestCase):
-    def test_parse_ab_av1_success_and_failure(self) -> None:
-        ok = parse_ab_av1_output(
-            0,
-            "crf 26.5 VMAF 95.42 predicted video stream size 412.50 MiB (48.5%) taking 12 minutes\n",
-            "",
-        )
-        self.assertTrue(ok.sucesso)
-        self.assertEqual(ok.crf, 26.5)
-        self.assertEqual(ok.vmaf, 95.42)
-        self.assertEqual(ok.predicted_percent, 48.5)
+    def test_planejar_amostras_proporcional_limites_e_sem_sobreposicao(self) -> None:
+        # Vídeos curtos (<= 60s) são avaliados por inteiro em 1 única amostra.
+        w_curto = planejar_amostras(45.0)
+        self.assertEqual(len(w_curto), 1)
+        self.assertIsNone(w_curto[0].duration_sec)
 
-        fail = parse_ab_av1_output(
-            1,
-            "",
-            "crf 18 VMAF 94.10 (108%)\nError: Failed to find a suitable crf\n",
+        w_60 = planejar_amostras(60.0)
+        self.assertEqual(len(w_60), 1)
+        self.assertIsNone(w_60[0].duration_sec)
+
+        # Vídeo de 70s cai no mínimo de 4 amostras x 12s sem sobreposição.
+        w_70 = planejar_amostras(70.0)
+        self.assertEqual(len(w_70), 4)
+        for a, b in zip(w_70, w_70[1:]):
+            assert a.duration_sec is not None
+            self.assertLessEqual(a.start_sec + a.duration_sec, b.start_sec)
+
+        # Episódio típico de 24 min (1440s) -> exatamente 18 amostras x 12s = 216s (15%).
+        w_24m = planejar_amostras(1440.0)
+        self.assertEqual(len(w_24m), 18)
+        self.assertAlmostEqual(sum(w.duration_sec or 0.0 for w in w_24m), 216.0)
+        self.assertGreater(w_24m[0].start_sec, 0.0)
+        assert w_24m[-1].duration_sec is not None
+        self.assertLess(w_24m[-1].start_sec + w_24m[-1].duration_sec, 1440.0)
+        for a, b in zip(w_24m, w_24m[1:]):
+            assert a.duration_sec is not None
+            self.assertLess(a.start_sec + a.duration_sec, b.start_sec)
+
+        # Filme de 2h (7200s) -> limitado ao teto de 36 amostras.
+        w_filme = planejar_amostras(7200.0)
+        self.assertEqual(len(w_filme), 36)
+
+    def test_selecionar_modelo_vmaf_percentil_e_parse_json(self) -> None:
+        self.assertEqual(selecionar_modelo_vmaf(1080), "vmaf_v0.6.1")
+        self.assertEqual(selecionar_modelo_vmaf(1440), "vmaf_v0.6.1")
+        self.assertEqual(selecionar_modelo_vmaf(2160), "vmaf_4k_v0.6.1")
+        self.assertEqual(selecionar_modelo_vmaf(1080, "vmaf_v0.6.1neg"), "vmaf_v0.6.1neg")
+
+        self.assertAlmostEqual(calcular_percentil([90.0, 92.0, 95.0, 98.0, 100.0], 5.0), 90.4)
+        self.assertAlmostEqual(calcular_percentil([96.5], 5.0), 96.5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "vmaf.json"
+            jpath.write_text(
+                json.dumps(
+                    {
+                        "frames": [
+                            {"frameNum": 0, "metrics": {"vmaf": 92.0}},
+                            {"frameNum": 1, "metrics": {"vmaf": 97.0}},
+                            {"frameNum": 2, "metrics": {"vmaf": 98.0}},
+                        ],
+                        "pooled_metrics": {
+                            "vmaf": {
+                                "min": 92.0,
+                                "mean": 95.6667,
+                                "harmonic_mean": 95.59,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hm, mean_v, min_v, frames = parse_libvmaf_json(jpath)
+            self.assertAlmostEqual(hm, 95.59)
+            self.assertAlmostEqual(mean_v, 95.6667)
+            self.assertAlmostEqual(min_v, 92.0)
+            self.assertEqual(frames, [92.0, 97.0, 98.0])
+
+    def test_busca_binaria_nativa_short_circuit_e_ordenacao_adaptativa(self) -> None:
+        # 6 amostras: amostra #4 (idx 4) é a cena de ação difícil; só atinge >= 95.0 em CRF <= 20.
+        cfg = EncodeConfig(
+            min_crf=14,
+            max_crf=35,
+            min_vmaf=95.0,
+            max_encoded_percent=95.0,
+            sample_percent=15.0,
+            sample_duration_sec=12.0,
+            min_samples=6,
+            max_samples=6,
         )
-        self.assertFalse(fail.sucesso)
-        self.assertIsNotNone(fail.motivo_falha)
-        assert fail.motivo_falha is not None
-        self.assertIn("Failed to find a suitable crf", fail.motivo_falha)
+        chamadas_por_crf: dict[int, list[int]] = {}
+
+        def fake_extractor(_input, windows, ref_dir, _info, **_kw):
+            return [
+                SampleReference(
+                    index=w.index,
+                    start_sec=w.start_sec,
+                    duration_sec=w.duration_sec,
+                    path=ref_dir / f"ref_{w.index:02d}.mkv",
+                    ref_bytes=100_000,
+                )
+                for w in windows
+            ]
+
+        def fake_evaluator(ref: SampleReference, crf: int, _cfg, _iter_dir, **_kw) -> SampleEvalResult:
+            chamadas_por_crf.setdefault(crf, []).append(ref.index)
+            if ref.index == 4:
+                hm = 102.0 - 0.35 * crf  # CRF 20 -> 95.0; CRF 21 -> 94.65 (< 95)
+            else:
+                hm = 105.0 - 0.30 * crf  # Cenas fáceis sempre altas
+            enc_bytes = int(100_000 * max(0.2, 1.05 - 0.02 * crf))  # CRF 20 -> 65%
+            return SampleEvalResult(
+                index=ref.index,
+                ref_bytes=ref.ref_bytes,
+                enc_bytes=enc_bytes,
+                harmonic_mean=hm,
+                mean=hm + 0.5,
+                min_score=hm - 1.0,
+                frame_scores=[hm - 0.5, hm, hm + 0.5],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dummy_vid = root / "ep.mkv"
+            dummy_vid.write_bytes(b"x" * 1000)
+            from media_probe import MediaInfo, VideoStreamInfo
+
+            fake_info = MediaInfo(
+                path=dummy_vid,
+                file_size_bytes=1_000_000,
+                format_name="matroska",
+                duration_sec=600.0,
+                video_streams=[VideoStreamInfo(0, "h264", 1920, 1080, "yuv420p", 8, 5_000_000, 600.0)],
+                audio_streams=[],
+                subtitle_count=0,
+                attachment_count=0,
+            )
+
+            res = run_native_crf_search(
+                dummy_vid,
+                cfg,
+                root / "tmp",
+                orig_info=fake_info,
+                sample_extractor=fake_extractor,
+                sample_evaluator=fake_evaluator,
+            )
+
+        self.assertTrue(res.sucesso)
+        self.assertEqual(res.crf, 20)
+        self.assertAlmostEqual(res.vmaf_pior_amostra_harmonico or 0.0, 95.0, places=2)
+        self.assertEqual(res.vmaf, res.vmaf_pior_amostra_harmonico)
+        self.assertGreater(res.vmaf_medio or 0.0, 95.0)
+        self.assertIsNotNone(res.vmaf_p5)
+        self.assertEqual(res.amostras_avaliadas, 6)
+        self.assertAlmostEqual(res.predicted_percent or 0.0, 65.0, places=1)
+
+        # Primeira tentativa (CRF 24) deve abortar na amostra #4 (não avalia #5) -> short-circuit!
+        self.assertEqual(chamadas_por_crf[24], [0, 1, 2, 3, 4])
+        # Próxima tentativa (CRF 18) deve testar a amostra #4 PRIMEIRO (ordenação adaptativa)!
+        self.assertEqual(chamadas_por_crf[18][0], 4)
+        # Tentativa seguinte que falha (CRF 21) deve falhar logo na 1ª amostra (#4) -> 1 amostra só!
+        self.assertEqual(chamadas_por_crf[21], [4])
+
+    def test_integracao_real_ffmpeg_libsvtav1_e_libvmaf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vid = root / "ep_real.mkv"
+            _gerar_video_teste_mkv(vid, audio_codec="pcm_s16le", duration_sec=2, incluir_legenda=False)
+            cfg = EncodeConfig(
+                preset=8,
+                min_crf=18,
+                max_crf=30,
+                min_vmaf=88.0,
+                max_encoded_percent=500.0,  # vídeo sintético muito curto; foco é validar pipeline real
+                svt_params="tune=0",
+            )
+            res = run_native_crf_search(vid, cfg, root / "tmp")
+            self.assertTrue(res.sucesso, msg=f"Motivo: {res.motivo_falha}")
+            assert res.crf is not None
+            self.assertGreaterEqual(res.crf, 18)
+            self.assertLessEqual(res.crf, 30)
+            self.assertGreaterEqual(res.vmaf_pior_amostra_harmonico or 0.0, 88.0)
+            self.assertGreaterEqual(res.vmaf_medio or 0.0, 88.0)
+            self.assertIsNotNone(res.vmaf_p5)
+            self.assertEqual(res.amostras_avaliadas, 1)
 
     def test_planejamento_audio_stereo_surround_opus_e_aviso_lossy_baixo(self) -> None:
         streams = [
@@ -163,21 +326,29 @@ class TestModulo03Unit(unittest.TestCase):
         )
         self.assertIn("libsvtav1", cmd)
         self.assertIn("yuv420p10le", cmd)
+        self.assertIn("-svtav1-params", cmd)
+        self.assertIn("tune=0", cmd)
         self.assertIn("-mapping_family:a:1", cmd)
         self.assertIn("-c:a:2", cmd)
         self.assertIn("-c:s", cmd)
         self.assertIn("-c:t", cmd)
 
-        ab_cmd = build_ab_av1_command(Path("in.mkv"), cfg, Path("/tmp/ab"))
-        self.assertIn("--min-vmaf", ab_cmd)
-        self.assertIn("95", ab_cmd)
-        self.assertIn("--max-encoded-percent", ab_cmd)
+        sample_cmd = build_sample_encode_command(Path("ref.mkv"), Path("enc.mkv"), 28, cfg)
+        self.assertIn("libsvtav1", sample_cmd)
+        self.assertIn("yuv420p10le", sample_cmd)
+        self.assertIn("-svtav1-params", sample_cmd)
+        self.assertIn("tune=0", sample_cmd)
 
     def test_notebook_colab_eh_json_valido(self) -> None:
         nb_path = MOD_03_DIR / "colab_reencode.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
-        self.assertGreaterEqual(len(nb["cells"]), 6)
+        self.assertGreaterEqual(len(nb["cells"]), 7)
+        all_source = "\n".join("".join(cell.get("source") or []) for cell in nb["cells"])
+        self.assertNotIn("ab-av1", all_source)
+        self.assertIn('SVT_PARAMS = "tune=0"', all_source)
+        self.assertIn("SAMPLE_PERCENT = 15.0", all_source)
+        self.assertIn("[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo].tar", all_source)
 
     def test_estimativa_tempo_e_info_sistema(self) -> None:
         info = coletar_info_sistema(Path("/tmp"), Path("/tmp"))
@@ -329,17 +500,21 @@ class TestModulo03EndToEnd(unittest.TestCase):
         )
         orig_size = tar_orig.stat().st_size
 
-        # Simula ab-av1 informando que vídeo não precisa reencodar (cai no fallback copy vídeo + Opus 160k real)
+        # Simula busca nativa informando que vídeo não precisa reencodar (cai no fallback copy vídeo + Opus 160k real)
         # e simula queda do Colab no 2º episódio na 1ª tentativa!
-        chamadas_ab: list[str] = []
+        chamadas_busca: list[str] = []
 
-        def ab_runner_com_queda(video_path: Path, _cfg: EncodeConfig, _tmp: Path) -> AbAv1SearchResult:
-            chamadas_ab.append(video_path.name)
-            if video_path.name == "ep02.mkv" and len(chamadas_ab) == 2:
+        def crf_runner_com_queda(video_path: Path, _cfg: EncodeConfig, _tmp: Path) -> CrfSearchResult:
+            chamadas_busca.append(video_path.name)
+            if video_path.name == "ep02.mkv" and len(chamadas_busca) == 2:
                 raise RuntimeError("Simulacao: sessao do Google Colab desconectou!")
-            return AbAv1SearchResult(
+            return CrfSearchResult(
                 sucesso=False,
-                motivo_falha="ab-av1: VMAF 95 excederia 95% neste clipe de teste",
+                vmaf=95.2,
+                vmaf_pior_amostra_harmonico=95.2,
+                amostras_avaliadas=18,
+                predicted_percent=104.5,
+                motivo_falha="busca nativa: VMAF 95 excederia 95% neste clipe de teste",
             )
 
         # Execução 1: ep01 conclui e grava checkpoint criptografado; ep02 falha
@@ -355,8 +530,10 @@ class TestModulo03EndToEnd(unittest.TestCase):
                 str(self.dir_trabalho),
                 "--env",
                 str(self.env_file),
+                "--apenas",
+                "FrierenTeste.tar",
             ],
-            ab_av1_runner=ab_runner_com_queda,
+            crf_search_runner=crf_runner_com_queda,
         )
         self.assertEqual(rc1, 1)
 
@@ -366,7 +543,7 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertEqual(len(list(ck_dir.glob("*.bin.gpg"))), 1)
         self.assertEqual(len(list(ck_dir.glob("*.mkv"))), 0)
 
-        # Execução 2: retoma do checkpoint (ep01 NÃO roda ab-av1 de novo!), finaliza ep02 e gera .tar.gpg
+        # Execução 2: retoma do checkpoint (ep01 NÃO roda busca de novo!), finaliza ep02 e gera .tar.gpg
         rc2 = MODULO_03.run_cli(
             [
                 "--dir-entrada",
@@ -380,12 +557,12 @@ class TestModulo03EndToEnd(unittest.TestCase):
                 "--env",
                 str(self.env_file),
             ],
-            ab_av1_runner=ab_runner_com_queda,
+            crf_search_runner=crf_runner_com_queda,
         )
         self.assertEqual(rc2, 0)
         # ep01 foi chamado só 1 vez (retomado do checkpoint na 2ª execução); ep02 foi tentado 2 vezes
-        self.assertEqual(chamadas_ab.count("ep01.mkv"), 1)
-        self.assertEqual(chamadas_ab.count("ep02.mkv"), 2)
+        self.assertEqual(chamadas_busca.count("ep01.mkv"), 1)
+        self.assertEqual(chamadas_busca.count("ep02.mkv"), 2)
 
         # Original intacto e checkpoint limpo
         self.assertTrue(tar_orig.is_file())
@@ -402,8 +579,15 @@ class TestModulo03EndToEnd(unittest.TestCase):
         rel = meta["relatorio_reencode"]
         self.assertGreater(rel["ganho_tar_bytes"], 0)
         self.assertGreater(rel["ganho_tar_percent"], 10.0)
+        self.assertEqual(rel["parametros"]["motor_busca_crf"], "nativo_vmaf_harmonico_pior_amostra")
+        self.assertEqual(rel["parametros"]["svt_params"], "tune=0")
+        self.assertEqual(rel["parametros"]["sample_percent"], 15.0)
+        self.assertEqual(rel["parametros"]["min_crf"], 14)
+        self.assertEqual(rel["parametros"]["max_crf"], 35)
         self.assertEqual(len(rel["episodios"]), 2)
         self.assertEqual(rel["episodios"][0]["avaliacao_audio"][0]["codec_depois"], "opus")
+        self.assertEqual(rel["episodios"][0]["vmaf_pior_amostra_harmonico"], 95.2)
+        self.assertEqual(rel["episodios"][0]["amostras_avaliadas"], 18)
 
         # Descriptografa e extrai o .tar.gpg final para validar integridade completa
         extracao = self.root / "verificacao_final"
@@ -421,16 +605,16 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertIn("VMAF 95 excederia 95%", rel_md)
 
     def test_tar_que_nao_compensa_nao_grava_copia_e_registra_motivo(self) -> None:
-        # Episódio já com áudio Opus 128k (<=160k -> copy) e ab-av1 recusando vídeo -> nada compensa!
+        # Episódio já com áudio Opus 128k (<=160k -> copy) e busca recusando vídeo -> nada compensa!
         self._criar_tar_anime(
             "JaCompactado",
             [("ep01.mkv", "libopus", "128k")],
         )
 
-        def ab_fail(_video_path: Path, _cfg: EncodeConfig, _tmp: Path) -> AbAv1SearchResult:
-            return AbAv1SearchResult(
+        def crf_fail(_video_path: Path, _cfg: EncodeConfig, _tmp: Path) -> CrfSearchResult:
+            return CrfSearchResult(
                 sucesso=False,
-                motivo_falha="ab-av1: vídeo já altamente comprimido (VMAF 95 ficaria em 112%)",
+                motivo_falha="busca nativa: vídeo já altamente comprimido (VMAF 95 ficaria em 112%)",
             )
 
         rc = MODULO_03.run_cli(
@@ -446,7 +630,7 @@ class TestModulo03EndToEnd(unittest.TestCase):
                 "--env",
                 str(self.env_file),
             ],
-            ab_av1_runner=ab_fail,
+            crf_search_runner=crf_fail,
         )
         self.assertEqual(rc, 0)
         # Não deve gravar .tar.gpg inútil, apenas .nao_compensou.json
@@ -465,13 +649,13 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertIn("JaCompactado", rel_md)
         self.assertIn("nao_compensou", rel_md)
 
-        # Segunda execução pula automaticamente sem chamar ab-av1
+        # Segunda execução pula automaticamente sem chamar busca
         chamado = False
 
-        def ab_nao_deve_rodar(*_args):
+        def crf_nao_deve_rodar(*_args):
             nonlocal chamado
             chamado = True
-            return ab_fail(*_args)
+            return crf_fail(*_args)
 
         rc_skip = MODULO_03.run_cli(
             [
@@ -486,7 +670,7 @@ class TestModulo03EndToEnd(unittest.TestCase):
                 "--env",
                 str(self.env_file),
             ],
-            ab_av1_runner=ab_nao_deve_rodar,
+            crf_search_runner=crf_nao_deve_rodar,
         )
         self.assertEqual(rc_skip, 0)
         self.assertFalse(chamado)
@@ -526,17 +710,17 @@ class TestModulo03EndToEnd(unittest.TestCase):
         )
         orig_size = tar_orig.stat().st_size
 
-        chamadas_ab: list[str] = []
+        chamadas_busca: list[str] = []
 
-        def ab_runner_com_queda(video_path: Path, _cfg: EncodeConfig, _tmp: Path) -> AbAv1SearchResult:
+        def crf_runner_com_queda(video_path: Path, _cfg: EncodeConfig, _tmp: Path) -> CrfSearchResult:
             rel_tag = f"{video_path.parent.name}/{video_path.name}"
-            chamadas_ab.append(rel_tag)
+            chamadas_busca.append(rel_tag)
             # Simula queda do Colab no 3º episódio (Temporada 2/ep01.mkv) na 1ª tentativa
-            if rel_tag == "Temporada 2/ep01.mkv" and chamadas_ab.count(rel_tag) == 1:
+            if rel_tag == "Temporada 2/ep01.mkv" and chamadas_busca.count(rel_tag) == 1:
                 raise RuntimeError("Simulacao: queda do Colab no meio de multiplas subpastas!")
-            return AbAv1SearchResult(
+            return CrfSearchResult(
                 sucesso=False,
-                motivo_falha="ab-av1: fallback áudio Opus no teste",
+                motivo_falha="busca nativa: fallback áudio Opus no teste",
             )
 
         base_args = [
@@ -553,7 +737,7 @@ class TestModulo03EndToEnd(unittest.TestCase):
         ]
 
         # Execução 1: conclui Filmes/Extra/filme01.mov e Temporada 1/ep01.mkv; falha em Temporada 2/ep01.mkv
-        rc1 = MODULO_03.run_cli(base_args, ab_av1_runner=ab_runner_com_queda)
+        rc1 = MODULO_03.run_cli(base_args, crf_search_runner=crf_runner_com_queda)
         self.assertEqual(rc1, 1)
 
         ck_dir = self.dir_checkpoint / "ColecaoComSubpastas"
@@ -567,13 +751,13 @@ class TestModulo03EndToEnd(unittest.TestCase):
             "_sha256_file",
             side_effect=AssertionError("_sha256_file não deve ser chamado na retomada/passagem única!"),
         ):
-            rc2 = MODULO_03.run_cli(base_args, ab_av1_runner=ab_runner_com_queda)
+            rc2 = MODULO_03.run_cli(base_args, crf_search_runner=crf_runner_com_queda)
         self.assertEqual(rc2, 0)
 
         # Filmes/Extra e Temporada 1 não foram reprocessados na 2ª execução!
-        self.assertEqual(chamadas_ab.count("Extra/filme01.mov"), 1)
-        self.assertEqual(chamadas_ab.count("Temporada 1/ep01.mkv"), 1)
-        self.assertEqual(chamadas_ab.count("Temporada 2/ep01.mkv"), 2)
+        self.assertEqual(chamadas_busca.count("Extra/filme01.mov"), 1)
+        self.assertEqual(chamadas_busca.count("Temporada 1/ep01.mkv"), 1)
+        self.assertEqual(chamadas_busca.count("Temporada 2/ep01.mkv"), 2)
 
         saida_gpg = self.dir_reencodados / "ColecaoComSubpastas.tar.gpg"
         saida_meta = self.dir_reencodados / "ColecaoComSubpastas.meta.json"

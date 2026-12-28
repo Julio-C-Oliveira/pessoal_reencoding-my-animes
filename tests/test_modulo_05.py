@@ -328,6 +328,7 @@ class TestModulo05Download(unittest.TestCase):
 
         self.fake_session = FakeDriveDownloadSession()
         self.animes_id = self.fake_session.add_folder("Animes", parent_id="root")
+        self.original_id = self.fake_session.add_folder("original", parent_id=self.animes_id)
         self.reencodados_id = self.fake_session.add_folder("reencodados", parent_id=self.animes_id)
 
     def tearDown(self) -> None:
@@ -582,6 +583,201 @@ class TestModulo05Download(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertFalse(self.destino_dir.exists())
+
+    def test_interativo_comparacao_baixa_original_e_reencodado_com_parada_antecipada(self) -> None:
+        orig_ep01 = os.urandom(300 * 1024)
+        orig_ep02 = os.urandom(2 * 1024 * 1024)
+        reenc_ep01 = os.urandom(120 * 1024)
+        reenc_ep02 = os.urandom(1500 * 1024)
+
+        # Publica ORIGINAL em Animes/original (com extensão .mp4 na subpasta S01/)
+        pasta_orig_src = self.root / "src_orig" / "CodeGeass"
+        (pasta_orig_src / "S01").mkdir(parents=True)
+        (pasta_orig_src / "S01" / "ep01.mp4").write_bytes(orig_ep01)
+        (pasta_orig_src / "S01" / "ep02.mp4").write_bytes(orig_ep02)
+        tar_orig_bytes = _empacotar_tar_gpg(
+            pasta_orig_src, self.root / "CodeGeass_orig.tar.gpg", self.passphrase
+        )
+        orig_tar_id = self.fake_session.add_file("CodeGeass.tar.gpg", self.original_id, tar_orig_bytes)
+
+        # Publica REENCODADO em Animes/reencodados (convertido para .mkv na mesma subpasta S01/)
+        pasta_reenc_src = self.root / "src_reenc" / "CodeGeass"
+        (pasta_reenc_src / "S01").mkdir(parents=True)
+        (pasta_reenc_src / "S01" / "ep01.mkv").write_bytes(reenc_ep01)
+        (pasta_reenc_src / "S01" / "ep02.mkv").write_bytes(reenc_ep02)
+        tar_reenc_bytes = _empacotar_tar_gpg(
+            pasta_reenc_src, self.root / "CodeGeass_reenc.tar.gpg", self.passphrase
+        )
+        reenc_tar_id = self.fake_session.add_file("CodeGeass.tar.gpg", self.reencodados_id, tar_reenc_bytes)
+
+        meta = {
+            "versao_schema": 1,
+            "nome_pasta": "CodeGeass",
+            "arquivo_criptografado": "CodeGeass.tar.gpg",
+            "arquivo_original": "CodeGeass.tar.gpg",
+            "tamanho_criptografado_bytes": len(tar_reenc_bytes),
+            "sha256_criptografado": hashlib.sha256(tar_reenc_bytes).hexdigest(),
+            "md5_criptografado": hashlib.md5(tar_reenc_bytes).hexdigest(),
+            "relatorio_reencode": {
+                "ganho_tar_percent": 32.0,
+                "episodios": [
+                    {
+                        "arquivo_relativo_origem": "S01/ep01.mp4",
+                        "arquivo_relativo_saida": "S01/ep01.mkv",
+                        "tamanho_original_bytes": len(orig_ep01),
+                        "tamanho_final_bytes": len(reenc_ep01),
+                        "acao_video": "av1",
+                        "codec_video_antes": "h264",
+                        "codec_video_depois": "av1",
+                        "crf_escolhido": 28.0,
+                        "vmaf_estimado": 95.6,
+                        "ganho_percent": 60.0,
+                    },
+                    {
+                        "arquivo_relativo_origem": "S01/ep02.mp4",
+                        "arquivo_relativo_saida": "S01/ep02.mkv",
+                        "tamanho_original_bytes": len(orig_ep02),
+                        "tamanho_final_bytes": len(reenc_ep02),
+                        "acao_video": "av1",
+                        "codec_video_antes": "h264",
+                        "codec_video_depois": "av1",
+                        "crf_escolhido": 27.0,
+                        "vmaf_estimado": 95.4,
+                        "ganho_percent": 26.8,
+                    },
+                ],
+            },
+        }
+        self.fake_session.add_file(
+            "CodeGeass.meta.json",
+            self.reencodados_id,
+            json.dumps(meta, indent=2).encode("utf-8"),
+            mime_type="application/json",
+        )
+
+        # Menu interativo: anime 1 -> opção 3 (Comparar UM episódio) -> episódio 1
+        respostas = iter(["1", "3", "1"])
+        rc = MODULO_05.run_cli(
+            self._base_args(),
+            client_factory=self._make_factory(),
+            input_fn=lambda _prompt: next(respostas),
+        )
+        self.assertEqual(rc, 0)
+
+        out_orig = self.destino_dir / "CodeGeass" / "comparacao" / "S01" / "ep01__ORIGINAL.mp4"
+        out_reenc = self.destino_dir / "CodeGeass" / "comparacao" / "S01" / "ep01__REENCODADO.mkv"
+        self.assertTrue(out_orig.is_file())
+        self.assertTrue(out_reenc.is_file())
+        self.assertEqual(out_orig.read_bytes(), orig_ep01)
+        self.assertEqual(out_reenc.read_bytes(), reenc_ep01)
+
+        # Ambos os streams devem ter parado antecipadamente antes de baixar o .tar.gpg inteiro
+        self.assertLess(self.fake_session.bytes_served_by_id[orig_tar_id], len(tar_orig_bytes))
+        self.assertLess(self.fake_session.bytes_served_by_id[reenc_tar_id], len(tar_reenc_bytes))
+
+        # Nova execução via --comparar 1 sem --force deve pular ambos sem baixar nenhum byte dos .tar.gpg
+        reqs_antes = len(
+            [r for r in self.fake_session.media_requests if r[0] in {orig_tar_id, reenc_tar_id}]
+        )
+        rc_skip = MODULO_05.run_cli(
+            self._base_args() + ["--anime", "CodeGeass", "--comparar", "1"],
+            client_factory=self._make_factory(),
+        )
+        self.assertEqual(rc_skip, 0)
+        reqs_depois = len(
+            [r for r in self.fake_session.media_requests if r[0] in {orig_tar_id, reenc_tar_id}]
+        )
+        self.assertEqual(reqs_depois, reqs_antes)
+
+    def test_comparacao_falha_rapido_se_original_nao_existir_no_drive(self) -> None:
+        reenc_tar_id, _ = self._publicar_anime_no_drive("SemOriginal", {"ep01.mkv": b"ep1"})
+        rc = MODULO_05.run_cli(
+            self._base_args() + ["--anime", "SemOriginal", "--comparar", "1"],
+            client_factory=self._make_factory(),
+        )
+        self.assertEqual(rc, 1)
+        # Não deve desperdiçar banda baixando o reencodado se o original não existe
+        self.assertEqual(self.fake_session.bytes_served_by_id.get(reenc_tar_id, 0), 0)
+
+    def test_formatacao_vmaf_novo_e_legado(self) -> None:
+        from downloader import EpisodeInfo, RemoteAnime, carregar_detalhes_anime
+
+        ep_novo = EpisodeInfo(
+            indice=1,
+            caminho_relativo="ep01.mkv",
+            tamanho_bytes=150 * 1024 * 1024,
+            codec_video="av1",
+            crf=24.0,
+            vmaf=95.3,
+            vmaf_pior_amostra=95.3,
+            vmaf_medio=97.6,
+            vmaf_p5=95.1,
+            ganho_percent=38.5,
+        )
+        linha_novo = MODULO_05._formatar_linha_episodio(ep_novo)
+        self.assertIn("VMAF min 95.3 / méd 97.6", linha_novo)
+
+        ep_legado = EpisodeInfo(
+            indice=2,
+            caminho_relativo="ep02.mkv",
+            tamanho_bytes=120 * 1024 * 1024,
+            codec_video="av1",
+            crf=28.0,
+            vmaf=95.5,
+            ganho_percent=42.0,
+        )
+        linha_legado = MODULO_05._formatar_linha_episodio(ep_legado)
+        self.assertIn("VMAF 95.5", linha_legado)
+        self.assertNotIn("méd", linha_legado)
+
+        # Verifica leitura do .meta.json novo em obter_detalhes_anime
+        meta_novo = {
+            "nome_pasta": "AmagiTeste",
+            "relatorio_reencode": {
+                "ganho_tar_percent": 31.2,
+                "episodios": [
+                    {
+                        "arquivo_relativo_origem": "ep01.mkv",
+                        "arquivo_relativo_saida": "ep01.mkv",
+                        "tamanho_final_bytes": 1000,
+                        "codec_video_depois": "av1",
+                        "crf_escolhido": 23,
+                        "vmaf_estimado": 95.4,
+                        "vmaf_pior_amostra_harmonico": 95.4,
+                        "vmaf_medio": 97.8,
+                        "vmaf_p5": 95.1,
+                        "ganho_percent": 31.2,
+                    }
+                ],
+            },
+        }
+        meta_id = self.fake_session.add_file(
+            "AmagiTeste.meta.json",
+            self.reencodados_id,
+            json.dumps(meta_novo).encode("utf-8"),
+            mime_type="application/json",
+        )
+        anime_ref = RemoteAnime(
+            nome_base="AmagiTeste",
+            arquivo_tar="AmagiTeste.tar.gpg",
+            drive_file_id="f_tar",
+            size_bytes=1000,
+            md5_checksum="0" * 32,
+            modified_time=None,
+            meta_file_id=meta_id,
+        )
+        from gdrive import load_drive_config
+
+        client = self._make_factory()(
+            load_drive_config(env_file=self.env_file, state_dir=self.state_dir)
+        )
+        detalhes = carregar_detalhes_anime(client, anime_ref)
+        self.assertEqual(len(detalhes.episodios), 1)
+        ep_lido = detalhes.episodios[0]
+        self.assertAlmostEqual(ep_lido.vmaf or 0.0, 95.4)
+        self.assertAlmostEqual(ep_lido.vmaf_pior_amostra or 0.0, 95.4)
+        self.assertAlmostEqual(ep_lido.vmaf_medio or 0.0, 97.8)
+        self.assertAlmostEqual(ep_lido.vmaf_p5 or 0.0, 95.1)
 
 
 if __name__ == "__main__":

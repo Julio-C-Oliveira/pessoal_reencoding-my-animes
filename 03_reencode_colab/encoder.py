@@ -1,9 +1,8 @@
-"""Motor de decisão e reencode por episódio (ab-av1 + SVT-AV1 10-bit + Opus + MKV)."""
+"""Motor de decisão e reencode por episódio (busca nativa VMAF + SVT-AV1 10-bit + Opus + MKV)."""
 
 from __future__ import annotations
 
 import logging
-import re
 import subprocess
 import threading
 import time
@@ -11,6 +10,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from crf_search import (
+    DEFAULT_MAX_CRF,
+    DEFAULT_MAX_SAMPLES,
+    DEFAULT_MIN_CRF,
+    DEFAULT_MIN_SAMPLES,
+    DEFAULT_SAMPLE_DURATION_SEC,
+    DEFAULT_SAMPLE_PERCENT,
+    CrfSearchResult,
+    run_native_crf_search,
+)
 from media_probe import (
     AudioStreamInfo,
     MediaInfo,
@@ -26,22 +35,17 @@ class EncodeConfig:
     pix_fmt: str = "yuv420p10le"
     min_vmaf: float = 95.0
     max_encoded_percent: float = 95.0
-    min_crf: float | None = None
-    max_crf: float | None = None
-    svt_params: str | None = None
+    min_crf: int = DEFAULT_MIN_CRF
+    max_crf: int = DEFAULT_MAX_CRF
+    svt_params: str | None = "tune=0"
+    sample_percent: float = DEFAULT_SAMPLE_PERCENT
+    sample_duration_sec: float = DEFAULT_SAMPLE_DURATION_SEC
+    min_samples: int = DEFAULT_MIN_SAMPLES
+    max_samples: int = DEFAULT_MAX_SAMPLES
+    vmaf_model: str | None = None
     audio_bitrate_stereo_kbps: int = 160
     audio_bitrate_surround_kbps: int = 256
     min_tar_saving_percent: float = 1.0
-
-
-@dataclass(frozen=True)
-class AbAv1SearchResult:
-    sucesso: bool
-    crf: float | None = None
-    vmaf: float | None = None
-    predicted_percent: float | None = None
-    motivo_falha: str | None = None
-    raw_output: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,9 +97,13 @@ class EpisodeReport:
     codec_video_depois: str
     crf_escolhido: float | None
     vmaf_estimado: float | None
-    percentual_estimado_ab_av1: float | None
+    percentual_estimado_video: float | None
     legendas_preservadas: int
     anexos_fontes_preservados: int
+    vmaf_pior_amostra_harmonico: float | None = None
+    vmaf_medio: float | None = None
+    vmaf_p5: float | None = None
+    amostras_avaliadas: int | None = None
     avaliacao_audio: list[AudioTrackEvaluation] = field(default_factory=list)
     avisos: list[str] = field(default_factory=list)
 
@@ -105,136 +113,11 @@ class EpisodeReport:
         return data
 
 
-_AB_AV1_SUCCESS_RE = re.compile(
-    r"crf\s+(?P<crf>\d+(?:\.\d+)?)\s+VMAF\s+(?P<vmaf>\d+(?:\.\d+)?)(?:[^\n]*?\((?P<pct>\d+(?:\.\d+)?)%\))?",
-    re.IGNORECASE,
-)
-
-
-def parse_ab_av1_output(returncode: int, stdout: str, stderr: str) -> AbAv1SearchResult:
-    """Interpreta a saída do comando 'ab-av1 crf-search'."""
-    combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
-
-    if returncode == 0:
-        matches = list(_AB_AV1_SUCCESS_RE.finditer(combined))
-        if matches:
-            last = matches[-1]
-            crf = float(last.group("crf"))
-            vmaf = float(last.group("vmaf"))
-            pct = float(last.group("pct")) if last.group("pct") is not None else None
-            return AbAv1SearchResult(
-                sucesso=True,
-                crf=crf,
-                vmaf=vmaf,
-                predicted_percent=pct,
-                raw_output=combined,
-            )
-        return AbAv1SearchResult(
-            sucesso=False,
-            motivo_falha="ab-av1 retornou código 0, mas não foi possível extrair CRF/VMAF da saída.",
-            raw_output=combined,
-        )
-
-    # Extrai o motivo mais informativo das linhas de erro do ab-av1.
-    linhas = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-    erros = [ln for ln in linhas if "error" in ln.lower() or "failed" in ln.lower()]
-    resumo_erro = erros[-1] if erros else (linhas[-1] if linhas else f"código de saída {returncode}")
-    return AbAv1SearchResult(
-        sucesso=False,
-        motivo_falha=f"ab-av1 não encontrou CRF dentro das metas ({resumo_erro})",
-        raw_output=combined,
-    )
-
-
-def build_ab_av1_command(
-    input_path: Path,
-    config: EncodeConfig,
-    temp_dir: Path,
-) -> list[str]:
-    """Monta o comando 'ab-av1 crf-search' com SVT-AV1 10-bit e metas configuradas."""
-    cmd = [
-        "ab-av1",
-        "crf-search",
-        "-i",
-        str(input_path),
-        "-e",
-        "libsvtav1",
-        "--preset",
-        str(config.preset),
-        "--pix-format",
-        config.pix_fmt,
-        "--min-vmaf",
-        f"{config.min_vmaf:g}",
-        "--max-encoded-percent",
-        f"{config.max_encoded_percent:g}",
-        "--temp-dir",
-        str(temp_dir),
-    ]
-    if config.min_crf is not None:
-        cmd.extend(["--min-crf", f"{config.min_crf:g}"])
-    if config.max_crf is not None:
-        cmd.extend(["--max-crf", f"{config.max_crf:g}"])
-    if config.svt_params:
-        for param in config.svt_params.split(":"):
-            param = param.strip()
-            if param:
-                cmd.extend(["--svt", param])
-    return cmd
-
-
 def _format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
-
-
-def run_ab_av1_crf_search(
-    input_path: Path,
-    config: EncodeConfig,
-    temp_dir: Path,
-    *,
-    logger: logging.Logger | None = None,
-) -> AbAv1SearchResult:
-    """Executa ab-av1 crf-search exibindo cada tentativa de CRF/VMAF em tempo real."""
-    log = logger or logging.getLogger("reencoding_animes.encoder")
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    cmd = build_ab_av1_command(input_path, config, temp_dir)
-
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
-    stdout_lines: list[str] = []
-    stderr_lines: list[str] = []
-
-    def _read_stream(stream, target: list[str], prefix: str) -> None:
-        if stream is None:
-            return
-        try:
-            for raw_line in stream:
-                target.append(raw_line)
-                clean = raw_line.strip()
-                if not clean:
-                    continue
-                lower = clean.lower()
-                if any(tok in lower for tok in ("crf ", "vmaf", "sample", "predicted", "error", "failed")):
-                    log.info("    [ab-av1] %s", clean)
-        finally:
-            stream.close()
-
-    t_out = threading.Thread(target=_read_stream, args=(proc.stdout, stdout_lines, "out"), daemon=True)
-    t_err = threading.Thread(target=_read_stream, args=(proc.stderr, stderr_lines, "err"), daemon=True)
-    t_out.start()
-    t_err.start()
-
-    returncode = proc.wait()
-    t_out.join(timeout=5)
-    t_err.join(timeout=5)
-    return parse_ab_av1_output(returncode, "".join(stdout_lines), "".join(stderr_lines))
 
 
 def _run_ffmpeg_with_progress(
@@ -537,7 +420,7 @@ def processar_episodio(
     *,
     rel_saida_override: Path | None = None,
     logger: logging.Logger | None = None,
-    ab_av1_runner: Callable[[Path, EncodeConfig, Path], AbAv1SearchResult] = run_ab_av1_crf_search,
+    crf_search_runner: Callable[[Path, EncodeConfig, Path], CrfSearchResult] | None = None,
     ffmpeg_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     probe_fn: Callable[[Path], MediaInfo] = probe_media,
 ) -> tuple[Path, EpisodeReport]:
@@ -568,7 +451,7 @@ def processar_episodio(
             codec_video_depois="nenhum",
             crf_escolhido=None,
             vmaf_estimado=None,
-            percentual_estimado_ab_av1=None,
+            percentual_estimado_video=None,
             legendas_preservadas=orig_info.subtitle_count,
             anexos_fontes_preservados=orig_info.attachment_count,
             avaliacao_audio=[],
@@ -583,7 +466,7 @@ def processar_episodio(
             avisos.append(plan.aviso)
 
     encode_video_av1 = False
-    ab_result: AbAv1SearchResult | None = None
+    search_result: CrfSearchResult | None = None
     motivo_video_skip: str | None = None
 
     if primary_video.codec_name == "av1":
@@ -592,29 +475,64 @@ def processar_episodio(
         log.info("  %s: %s", rel_origem_str, motivo_video_skip)
     else:
         log.info(
-            "  %s: executando ab-av1 (preset=%d, min-vmaf=%g, max-size=%g%%)...",
+            "  %s: buscando CRF nativo (preset=%d, CRF %d..%d, piso harmônico>=%g, max=%g%%, svt=%s)...",
             rel_origem_str,
             config.preset,
+            config.min_crf,
+            config.max_crf,
             config.min_vmaf,
             config.max_encoded_percent,
+            config.svt_params or "padrão",
         )
-        ab_result = ab_av1_runner(input_path, config, temp_dir / "ab_av1_tmp")
-        if ab_result.sucesso and ab_result.crf is not None:
+        if crf_search_runner is not None:
+            search_result = crf_search_runner(input_path, config, temp_dir / "crf_search_tmp")
+        else:
+            search_result = run_native_crf_search(
+                input_path,
+                config,
+                temp_dir / "crf_search_tmp",
+                orig_info=orig_info,
+                logger=log,
+            )
+        if search_result.sucesso and search_result.crf is not None:
             encode_video_av1 = True
+            piso_val = (
+                search_result.vmaf_pior_amostra_harmonico
+                if search_result.vmaf_pior_amostra_harmonico is not None
+                else search_result.vmaf
+            )
+            extras_vmaf: list[str] = []
+            if piso_val is not None:
+                extras_vmaf.append(f"piso harmônico={piso_val:.2f}")
+            if search_result.vmaf_medio is not None:
+                extras_vmaf.append(f"média={search_result.vmaf_medio:.2f}")
+            if search_result.vmaf_p5 is not None:
+                extras_vmaf.append(f"P5={search_result.vmaf_p5:.2f}")
+            if search_result.predicted_percent is not None:
+                extras_vmaf.append(f"estimado={search_result.predicted_percent:.1f}%")
             log.info(
-                "  %s: ab-av1 escolheu CRF=%g (VMAF=%.2f, estimado=%s%%)",
+                "  %s: busca nativa escolheu CRF=%g (%s)",
                 rel_origem_str,
-                ab_result.crf,
-                ab_result.vmaf or 0.0,
-                f"{ab_result.predicted_percent:.1f}" if ab_result.predicted_percent is not None else "?",
+                search_result.crf,
+                ", ".join(extras_vmaf) if extras_vmaf else "ok",
             )
         else:
             motivo_video_skip = (
-                ab_result.motivo_falha
-                or "ab-av1 não encontrou CRF adequado; vídeo mantido por cópia."
+                search_result.motivo_falha
+                or "Busca nativa não encontrou CRF adequado; vídeo mantido por cópia."
             )
             avisos.append(f"Vídeo não reencodado: {motivo_video_skip}")
             log.warning("  %s: %s (mantendo vídeo original, avaliando áudio)", rel_origem_str, motivo_video_skip)
+
+    piso_vmaf_report = (
+        (
+            search_result.vmaf_pior_amostra_harmonico
+            if search_result.vmaf_pior_amostra_harmonico is not None
+            else search_result.vmaf
+        )
+        if search_result
+        else None
+    )
 
     tem_audio_para_converter = any(p.acao == "opus" for p in audio_plans)
 
@@ -635,8 +553,12 @@ def processar_episodio(
             codec_video_antes=primary_video.codec_name,
             codec_video_depois=primary_video.codec_name,
             crf_escolhido=None,
-            vmaf_estimado=ab_result.vmaf if ab_result else None,
-            percentual_estimado_ab_av1=ab_result.predicted_percent if ab_result else None,
+            vmaf_estimado=piso_vmaf_report,
+            vmaf_pior_amostra_harmonico=search_result.vmaf_pior_amostra_harmonico if search_result else None,
+            vmaf_medio=search_result.vmaf_medio if search_result else None,
+            vmaf_p5=search_result.vmaf_p5 if search_result else None,
+            amostras_avaliadas=search_result.amostras_avaliadas if search_result else None,
+            percentual_estimado_video=search_result.predicted_percent if search_result else None,
             legendas_preservadas=orig_info.subtitle_count,
             anexos_fontes_preservados=orig_info.attachment_count,
             avaliacao_audio=_avaliar_audio(orig_info, None, audio_plans, usou_original=True),
@@ -656,7 +578,7 @@ def processar_episodio(
         input_path=input_path,
         output_path=output_path,
         encode_video_av1=encode_video_av1,
-        crf=ab_result.crf if (encode_video_av1 and ab_result) else None,
+        crf=search_result.crf if (encode_video_av1 and search_result) else None,
         config=config,
         audio_plans=audio_plans,
     )
@@ -713,9 +635,13 @@ def processar_episodio(
             acao_video="mantido_original",
             codec_video_antes=primary_video.codec_name,
             codec_video_depois=primary_video.codec_name,
-            crf_escolhido=ab_result.crf if (encode_video_av1 and ab_result) else None,
-            vmaf_estimado=ab_result.vmaf if ab_result else None,
-            percentual_estimado_ab_av1=ab_result.predicted_percent if ab_result else None,
+            crf_escolhido=search_result.crf if (encode_video_av1 and search_result) else None,
+            vmaf_estimado=piso_vmaf_report,
+            vmaf_pior_amostra_harmonico=search_result.vmaf_pior_amostra_harmonico if search_result else None,
+            vmaf_medio=search_result.vmaf_medio if search_result else None,
+            vmaf_p5=search_result.vmaf_p5 if search_result else None,
+            amostras_avaliadas=search_result.amostras_avaliadas if search_result else None,
+            percentual_estimado_video=search_result.predicted_percent if search_result else None,
             legendas_preservadas=orig_info.subtitle_count,
             anexos_fontes_preservados=orig_info.attachment_count,
             avaliacao_audio=_avaliar_audio(orig_info, None, audio_plans, usou_original=True),
@@ -739,9 +665,13 @@ def processar_episodio(
         acao_video=acao_video,
         codec_video_antes=primary_video.codec_name,
         codec_video_depois=final_info.primary_video.codec_name,
-        crf_escolhido=ab_result.crf if (encode_video_av1 and ab_result) else None,
-        vmaf_estimado=ab_result.vmaf if ab_result else None,
-        percentual_estimado_ab_av1=ab_result.predicted_percent if ab_result else None,
+        crf_escolhido=search_result.crf if (encode_video_av1 and search_result) else None,
+        vmaf_estimado=piso_vmaf_report,
+        vmaf_pior_amostra_harmonico=search_result.vmaf_pior_amostra_harmonico if search_result else None,
+        vmaf_medio=search_result.vmaf_medio if search_result else None,
+        vmaf_p5=search_result.vmaf_p5 if search_result else None,
+        amostras_avaliadas=search_result.amostras_avaliadas if search_result else None,
+        percentual_estimado_video=search_result.predicted_percent if search_result else None,
         legendas_preservadas=final_info.subtitle_count,
         anexos_fontes_preservados=final_info.attachment_count,
         avaliacao_audio=avaliacao_audio,

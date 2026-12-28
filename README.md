@@ -18,7 +18,7 @@ Pastas locais de animes (config/pastas.json)
         ▼                                                          ▼
 [Módulo 04] Limpeza local segura                        [Módulo 03] Google Colab / Linux
   • Reconfirma tamanho + MD5 na API do Drive              • Extrai Animes/original/*.tar.gpg
-  • Remove pasta original + .tar.gpg local                • ab-av1 (SVT-AV1 10-bit) + Opus
+  • Remove pasta original + .tar.gpg local                • Busca nativa VMAF (SVT-AV1 10-bit) + Opus
   • Arquiva .meta.json em registro/metas/                 • Checkpoint criptografado por episódio
   • Marca "limpo" em registro/historico_envios.json       • Salva em Animes/reencodados/ + relatórios
                                                                   │
@@ -39,7 +39,7 @@ pessoal_reencoding-my-animes/
 │   ├── entrada/                 # Saída padrão do Módulo 01 / fila de upload do Módulo 02
 │   ├── enviados/                # Arquivos locais movidos após confirmação + MD5 no Google Drive
 │   └── state/                   # token.json (OAuth) e sessions.json (retomada de upload)
-├── 03_reencode_colab/           # Módulo 03: Reencode AV1 (ab-av1) + Opus -> Animes/reencodados
+├── 03_reencode_colab/           # Módulo 03: Reencode AV1 (busca nativa VMAF) + Opus -> Animes/reencodados
 │   └── colab_reencode.ipynb     # Notebook pronto para executar no Google Colab
 ├── 04_limpeza_local/            # Módulo 04: Limpeza segura de originais + .tar.gpg após confirmar no Drive
 ├── 05_download_reencodados/     # Módulo 05: Download interativo em streaming de Animes/reencodados
@@ -63,7 +63,7 @@ pessoal_reencoding-my-animes/
 - **Python 3.10+**
 - **Módulo 01**: `tar` (GNU tar) e `gpg` (GnuPG 2.x) — sem dependências Python externas
 - **Módulos 02, 04 e 05**: dependências de `requirements.txt` em um `.venv` (`google-auth`, `google-auth-oauthlib`, `requests`) — o Módulo 05 também usa `gpg` no `PATH`
-- **Módulo 03**: `tar`, `gpg`, `ffmpeg` / `ffprobe` (com `libsvtav1`, `libvmaf` e `libopus`) e `ab-av1` — instalados automaticamente pela Célula 2 de `03_reencode_colab/colab_reencode.ipynb` no Google Colab (ou necessários no `PATH` para execução local)
+- **Módulo 03**: `tar`, `gpg` e `ffmpeg` / `ffprobe` (com `libsvtav1`, `libvmaf` e `libopus`) — instalados automaticamente pela Célula 2 de `03_reencode_colab/colab_reencode.ipynb` no Google Colab (ou necessários no `PATH` para execução local)
 
 ## Fluxo Completo (Módulos 01 → 02 → 04 / 03 → 05)
 
@@ -116,7 +116,7 @@ python3 04_limpeza_local/main.py --executar
 - Reconfirma na API do Google Drive se o arquivo existe, não está na lixeira e bate tamanho + MD5 antes de apagar a pasta original e o `.tar.gpg` local.
 - Arquiva o `.meta.json` em `registro/metas/` e marca o item como `"limpo"` em `registro/historico_envios.json`, evitando reprocessamento futuro.
 
-### 6. Módulo 03 — Reencode AV1 (`ab-av1`) + Opus no Google Colab (ou Linux local)
+### 6. Módulo 03 — Reencode AV1 (Busca Nativa VMAF) + Opus no Google Colab (ou Linux local)
 1. Crie `Animes/.env` no seu Google Drive contendo a mesma senha usada no Módulo 01:
    ```dotenv
    ANIME_CRYPTO_PASSPHRASE=sua-senha-forte-aqui
@@ -124,23 +124,24 @@ python3 04_limpeza_local/main.py --executar
 2. Abra [`03_reencode_colab/colab_reencode.ipynb`](03_reencode_colab/colab_reencode.ipynb) no Google Colab e execute as células em ordem (ou execute `python3 03_reencode_colab/main.py` diretamente em um Linux local).
 3. Para cada `.tar.gpg` em `Animes/original/`:
    - Exibe resumo de hardware (CPU, RAM, GPU e espaço livre), raio-X do anime e estimativa dinâmica de tempo.
-   - Roda `ab-av1 crf-search` (`libsvtav1` 10-bit `yuv420p10le`, `preset=4`, `VMAF >= 95`, limite `95%`) e `ffmpeg` com progresso em tempo real, convertendo áudio para **Opus** (`160k` stereo / `256k` 5.1+) e preservando legendas, fontes embutidas, capítulos e arquivos auxiliares.
+   - Executa busca binária nativa de CRF (`libsvtav1` 10-bit `yuv420p10le`, `preset=4`, `tune=0`, CRF `14..35`, piso VMAF harmônico `>= 95` em todas as amostras de `15%` × `12s`, limite `95%`) e `ffmpeg` com progresso em tempo real, convertendo áudio para **Opus** (`160k` stereo / `256k` 5.1+) e preservando legendas, fontes embutidas, capítulos e arquivos auxiliares.
    - Salva **checkpoint criptografado por episódio** em `Animes/.checkpoint_reencode/` para retomar automaticamente caso a sessão do Colab caia.
    - Grava o `.tar.gpg` + `.meta.json` final em `Animes/reencodados/` apenas se houver ganho real (`>= 1%` por padrão); caso contrário, registra `<Anime>.nao_compensou.json` com o motivo exato.
    - Atualiza os relatórios consolidados `Animes/reencodados/relatorio_reencode.md` e `relatorio_reencode.json`.
 
-### 7. Módulo 05 — Baixar animes reencodados (1 episódio ou todos)
+### 7. Módulo 05 — Baixar animes reencodados (1 episódio, todos ou comparação)
 ```bash
-# Modo interativo: lista Animes/reencodados, escolhe o anime e 1 episódio ou todos
+# Modo interativo: lista Animes/reencodados, escolhe o anime e 1 episódio, todos ou comparação
 python3 05_download_reencodados/main.py
 
 # Ou direto via CLI:
 python3 05_download_reencodados/main.py --listar
 python3 05_download_reencodados/main.py --anime "Frieren" --episodio 1
+python3 05_download_reencodados/main.py --anime "Frieren" --comparar 1
 python3 05_download_reencodados/main.py --anime "Frieren" --todos
 ```
 - Baixa e descriptografa em **streaming direto** (`Google Drive → gpg → extração`) para `05_download_reencodados/animes_baixados/<Anime>/`, sem gravar o `.tar.gpg` no disco.
-- Ao baixar apenas **1 episódio**, interrompe o download assim que o arquivo é extraído para economizar banda e tempo; ao baixar **todos**, valida GPG MDC + tamanho + MD5/SHA-256 ao final.
+- Ao baixar apenas **1 episódio** (ou usar `--comparar`, que baixa original + reencodado lado a lado em `comparacao/` com sufixos `__ORIGINAL` e `__REENCODADO`), interrompe o download assim que o arquivo é extraído para economizar banda e tempo; ao baixar **todos**, valida GPG MDC + tamanho + MD5/SHA-256 ao final.
 
 ## Documentação dos Módulos
 

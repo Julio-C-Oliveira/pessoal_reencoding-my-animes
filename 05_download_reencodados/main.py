@@ -19,9 +19,11 @@ for path_entry in (str(REPO_ROOT), str(MODULE_DIR), str(MOD_02_DIR)):
 
 from downloader import (  # noqa: E402
     AnimeDetails,
+    ComparisonResult,
     DownloadResult,
     EpisodeInfo,
     RemoteAnime,
+    baixar_comparacao_episodio,
     baixar_e_extrair_streaming,
     carregar_detalhes_anime,
     format_bytes,
@@ -64,6 +66,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Baixa somente o episódio informado (número da lista, caminho relativo ou nome do arquivo).",
     )
+    modo_group.add_argument(
+        "--comparar",
+        default=None,
+        help=(
+            "Modo comparação: baixa o episódio ORIGINAL (Animes/original) e o REENCODADO "
+            "(Animes/reencodados) lado a lado em <destino>/<Anime>/comparacao/."
+        ),
+    )
     parser.add_argument(
         "--destino",
         type=Path,
@@ -73,7 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pasta-remota",
         default=None,
-        help="Caminho da pasta no Google Drive separado por '/' (padrão: <GDRIVE_ROOT_FOLDER_NAME>/reencodados).",
+        help="Caminho da pasta de reencodados no Google Drive separado por '/' (padrão: <GDRIVE_ROOT_FOLDER_NAME>/reencodados).",
+    )
+    parser.add_argument(
+        "--pasta-original",
+        default=None,
+        help="Caminho da pasta de originais no Google Drive para comparação (padrão: <GDRIVE_ROOT_FOLDER_NAME>/original).",
     )
     parser.add_argument(
         "--force",
@@ -153,7 +168,9 @@ def _formatar_linha_episodio(ep: EpisodeInfo) -> str:
         detalhes_extra.append(ep.codec_video)
     if ep.crf is not None:
         detalhes_extra.append(f"CRF {ep.crf:g}")
-    if ep.vmaf is not None:
+    if ep.vmaf_pior_amostra is not None and ep.vmaf_medio is not None:
+        detalhes_extra.append(f"VMAF min {ep.vmaf_pior_amostra:.1f} / méd {ep.vmaf_medio:.1f}")
+    elif ep.vmaf is not None:
         detalhes_extra.append(f"VMAF {ep.vmaf:.1f}")
     if ep.ganho_percent is not None:
         detalhes_extra.append(f"-{ep.ganho_percent:.1f}%")
@@ -207,35 +224,46 @@ def _selecionar_anime(
 def _resolver_episodio_por_argumento(
     arg_ep: str,
     detalhes: AnimeDetails,
-) -> tuple[str, int | None, bool]:
-    """Resolve --episodio para (caminho_alvo, tamanho_esperado, match_substring)."""
+) -> tuple[str, int | None, EpisodeInfo | None, bool]:
+    """Resolve --episodio / --comparar para (caminho_reenc, tamanho_reenc, EpisodeInfo | None, match_substring)."""
     valor = arg_ep.strip()
     if detalhes.episodios:
         if valor.isdigit():
             idx = int(valor)
             if 1 <= idx <= len(detalhes.episodios):
                 ep = detalhes.episodios[idx - 1]
-                return ep.caminho_relativo, ep.tamanho_bytes, False
+                return ep.caminho_relativo, ep.tamanho_bytes, ep, False
             raise ValueError(
                 f"Número de episódio inválido ({idx}). Disponíveis: 1 a {len(detalhes.episodios)}."
             )
 
         val_low = valor.replace("\\", "/").lstrip("./").lower()
         for ep in detalhes.episodios:
-            if ep.caminho_relativo.lower() == val_low or Path(ep.caminho_relativo).name.lower() == val_low:
-                return ep.caminho_relativo, ep.tamanho_bytes, False
+            orig_rel = (ep.caminho_relativo_origem or "").lower()
+            if (
+                ep.caminho_relativo.lower() == val_low
+                or Path(ep.caminho_relativo).name.lower() == val_low
+                or orig_rel == val_low
+                or (orig_rel and Path(orig_rel).name.lower() == val_low)
+            ):
+                return ep.caminho_relativo, ep.tamanho_bytes, ep, False
 
-        parciais = [ep for ep in detalhes.episodios if val_low in ep.caminho_relativo.lower()]
+        parciais = [
+            ep
+            for ep in detalhes.episodios
+            if val_low in ep.caminho_relativo.lower()
+            or val_low in (ep.caminho_relativo_origem or "").lower()
+        ]
         if len(parciais) == 1:
             ep = parciais[0]
-            return ep.caminho_relativo, ep.tamanho_bytes, False
+            return ep.caminho_relativo, ep.tamanho_bytes, ep, False
         if len(parciais) > 1:
             nomes = ", ".join(ep.caminho_relativo for ep in parciais[:5])
             raise ValueError(f"Mais de um episódio corresponde a '{arg_ep}': {nomes}")
         raise ValueError(f"Episódio '{arg_ep}' não encontrado em '{detalhes.anime.nome_base}'.")
 
     # Sem .meta.json: permite busca por nome ou trecho diretamente no stream tar.
-    return valor, None, True
+    return valor, None, None, True
 
 
 def _selecionar_modo_e_episodio(
@@ -243,16 +271,21 @@ def _selecionar_modo_e_episodio(
     *,
     flag_todos: bool,
     flag_episodio: str | None,
+    flag_comparar: str | None,
     input_fn: Callable[[str], str],
     logger: logging.Logger,
-) -> tuple[str, str | None, int | None, bool] | None:
-    """Retorna (modo, episodio_alvo, tamanho_esperado, match_substring) ou None se cancelado."""
+) -> tuple[str, str | None, int | None, EpisodeInfo | None, bool] | None:
+    """Retorna (modo, episodio_alvo, tamanho_esperado, EpisodeInfo | None, match_substring) ou None."""
     if flag_todos:
-        return "todos", None, None, False
+        return "todos", None, None, None, False
 
     if flag_episodio is not None:
-        ep_alvo, ep_tam, use_sub = _resolver_episodio_por_argumento(flag_episodio, detalhes)
-        return "episodio", ep_alvo, ep_tam, use_sub
+        ep_alvo, ep_tam, ep_info, use_sub = _resolver_episodio_por_argumento(flag_episodio, detalhes)
+        return "episodio", ep_alvo, ep_tam, ep_info, use_sub
+
+    if flag_comparar is not None:
+        ep_alvo, ep_tam, ep_info, use_sub = _resolver_episodio_por_argumento(flag_comparar, detalhes)
+        return "comparar", ep_alvo, ep_tam, ep_info, use_sub
 
     info_parts = [format_bytes(detalhes.anime.size_bytes)]
     if detalhes.episodios:
@@ -262,14 +295,18 @@ def _selecionar_modo_e_episodio(
 
     logger.info("\nAnime selecionado: %s (%s)", detalhes.anime.nome_base, " | ".join(info_parts))
     logger.info("  [1] Baixar TODOS os episódios (e arquivos auxiliares)")
-    logger.info("  [2] Baixar SOMENTE UM episódio")
+    logger.info("  [2] Baixar SOMENTE UM episódio (reencodado)")
+    logger.info("  [3] Comparar UM episódio (baixar ORIGINAL + REENCODADO)")
     logger.info("  [0] Cancelar / sair\n")
 
-    escolha_modo = _prompt_escolha_numero("Escolha uma opção: ", 2, input_fn, logger)
+    escolha_modo = _prompt_escolha_numero("Escolha uma opção: ", 3, input_fn, logger)
     if escolha_modo is None:
         return None
     if escolha_modo == 1:
-        return "todos", None, None, False
+        return "todos", None, None, None, False
+
+    modo_escolhido = "comparar" if escolha_modo == 3 else "episodio"
+    acao_txt = "comparar" if modo_escolhido == "comparar" else "baixar"
 
     if detalhes.episodios:
         logger.info("\nEpisódios disponíveis em '%s':", detalhes.anime.nome_base)
@@ -278,7 +315,7 @@ def _selecionar_modo_e_episodio(
         logger.info("  [0] Cancelar / sair\n")
 
         escolha_ep = _prompt_escolha_numero(
-            "Escolha o número do episódio que deseja baixar: ",
+            f"Escolha o número do episódio que deseja {acao_txt}: ",
             len(detalhes.episodios),
             input_fn,
             logger,
@@ -286,19 +323,19 @@ def _selecionar_modo_e_episodio(
         if escolha_ep is None:
             return None
         ep = detalhes.episodios[escolha_ep - 1]
-        return "episodio", ep.caminho_relativo, ep.tamanho_bytes, False
+        return modo_escolhido, ep.caminho_relativo, ep.tamanho_bytes, ep, False
 
     logger.warning(
         "\nArquivo '%s.meta.json' não encontrado no Drive (lista prévia de episódios indisponível).",
         detalhes.anime.nome_base,
     )
     try:
-        termo = input_fn("Digite o nome ou trecho do episódio desejado (vazio para cancelar): ").strip()
+        termo = input_fn(f"Digite o nome ou trecho do episódio para {acao_txt} (vazio para cancelar): ").strip()
     except (EOFError, KeyboardInterrupt):
         return None
     if not termo:
         return None
-    return "episodio", termo, None, True
+    return modo_escolhido, termo, None, None, True
 
 
 def _imprimir_resumo(result: DownloadResult, logger: logging.Logger) -> None:
@@ -333,6 +370,45 @@ def _imprimir_resumo(result: DownloadResult, logger: logging.Logger) -> None:
     logger.info("=" * 60)
 
 
+def _imprimir_resumo_comparacao(comp: ComparisonResult, logger: logging.Logger) -> None:
+    arq_orig = comp.arquivo_original
+    arq_reenc = comp.arquivo_reencodado
+    tam_orig = arq_orig.stat().st_size if (arq_orig and arq_orig.is_file()) else 0
+    tam_reenc = arq_reenc.stat().st_size if (arq_reenc and arq_reenc.is_file()) else 0
+    ganho = tam_orig - tam_reenc
+    ganho_pct = (ganho / tam_orig * 100.0) if tam_orig > 0 else 0.0
+
+    logger.info("\n" + "=" * 60)
+    logger.info("RESUMO DA COMPARAÇÃO (ORIGINAL vs REENCODADO)")
+    logger.info("  Anime             : %s", comp.anime_reencodado.nome_base)
+    logger.info("  Pasta             : %s", comp.pasta_comparacao)
+    if arq_orig:
+        logger.info("  Original          : %s (%s)", arq_orig.name, format_bytes(tam_orig))
+    if arq_reenc:
+        logger.info("  Reencodado        : %s (%s)", arq_reenc.name, format_bytes(tam_reenc))
+    if tam_orig > 0 and tam_reenc > 0:
+        logger.info("  Diferença         : %s (%.2f%%)", format_bytes(abs(ganho)), ganho_pct)
+    ep = comp.episodio_info
+    if ep is not None:
+        detalhes_v: list[str] = []
+        if ep.codec_video_antes and ep.codec_video:
+            detalhes_v.append(f"{ep.codec_video_antes} -> {ep.codec_video}")
+        if ep.crf is not None:
+            detalhes_v.append(f"CRF {ep.crf:g}")
+        if ep.vmaf_pior_amostra is not None and ep.vmaf_medio is not None:
+            vmaf_txt = f"VMAF min {ep.vmaf_pior_amostra:.2f} / méd {ep.vmaf_medio:.2f}"
+            if ep.vmaf_p5 is not None:
+                vmaf_txt += f" / P5 {ep.vmaf_p5:.2f}"
+            detalhes_v.append(vmaf_txt)
+        elif ep.vmaf is not None:
+            detalhes_v.append(f"VMAF {ep.vmaf:.2f}")
+        if detalhes_v:
+            logger.info("  Vídeo (meta)      : %s", " | ".join(detalhes_v))
+    trafego_total = comp.resultado_original.bytes_baixados + comp.resultado_reencodado.bytes_baixados
+    logger.info("  Tráfego total     : %s", format_bytes(trafego_total))
+    logger.info("=" * 60)
+
+
 def run_cli(
     argv: list[str] | None = None,
     *,
@@ -355,6 +431,11 @@ def run_cli(
     else:
         pasta_remota = [drive_config.root_folder_name, drive_config.reencoded_subfolder_name]
     pasta_remota_label = "/".join(pasta_remota)
+
+    if args.pasta_original:
+        pasta_original = [p.strip() for p in args.pasta_original.split("/") if p.strip()]
+    else:
+        pasta_original = [drive_config.root_folder_name, drive_config.subfolder_name]
 
     try:
         folder_id, animes = listar_animes_reencodados(client, pasta_remota)
@@ -399,6 +480,7 @@ def run_cli(
             detalhes,
             flag_todos=args.todos,
             flag_episodio=args.episodio,
+            flag_comparar=args.comparar,
             input_fn=input_fn,
             logger=logger,
         )
@@ -410,13 +492,49 @@ def run_cli(
         logger.info("Operação cancelada pelo usuário.")
         return 0
 
-    modo, episodio_alvo, ep_tamanho_esperado, match_substring = selecao
+    modo, episodio_alvo, ep_tamanho_esperado, ep_info, match_substring = selecao
 
     try:
         passphrase = get_passphrase(env_var=args.env_var, env_file=args.env)
     except EnvError as exc:
         logger.error("Erro de credencial GPG: %s", exc)
         return 1
+
+    if modo == "comparar":
+        assert episodio_alvo is not None
+        ep_orig_alvo = (
+            ep_info.caminho_relativo_origem
+            if (ep_info is not None and ep_info.caminho_relativo_origem)
+            else episodio_alvo
+        )
+        ep_orig_tam = ep_info.tamanho_original_bytes if ep_info is not None else None
+        logger.info(
+            "\nIniciando comparação em streaming de '%s' para '%s'...",
+            anime_escolhido.nome_base,
+            args.destino / anime_escolhido.nome_base / "comparacao",
+        )
+        try:
+            comp = baixar_comparacao_episodio(
+                client=client,
+                detalhes=detalhes,
+                pasta_original=pasta_original,
+                dir_destino=args.destino,
+                passphrase=passphrase,
+                episodio_reencodado=episodio_alvo,
+                episodio_original=ep_orig_alvo,
+                tamanho_reencodado_esperado=ep_tamanho_esperado,
+                tamanho_original_esperado=ep_orig_tam,
+                episodio_info=ep_info,
+                match_substring=match_substring,
+                force=args.force,
+                logger=logger,
+            )
+        except Exception as exc:
+            logger.error("Falha durante o download de comparação: %s", exc)
+            return 1
+
+        _imprimir_resumo_comparacao(comp, logger)
+        return 0
 
     logger.info(
         "\nIniciando download em streaming de '%s' para '%s'...",

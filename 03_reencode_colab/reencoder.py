@@ -20,12 +20,11 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, Callable
 
+from crf_search import CrfSearchResult
 from encoder import (
-    AbAv1SearchResult,
     EncodeConfig,
     EpisodeReport,
     processar_episodio,
-    run_ab_av1_crf_search,
 )
 from media_probe import MediaInfo, is_video_file, probe_media
 
@@ -187,10 +186,10 @@ def estimar_tempo_reencode_segundos(
     preset: int,
     cpu_count: int,
 ) -> tuple[float, float]:
-    """Estima faixa (otimista, conservadora) em segundos para SVT-AV1 10-bit + busca ab-av1.
+    """Estima faixa (otimista, conservadora) em segundos para SVT-AV1 10-bit + busca nativa VMAF.
 
     Referência aproximada para anime em CPU:
-    - 1080p preset 4 com 4 vCPUs ~ 0.45x a 0.90x do tempo real (+ ~2-4 min de busca ab-av1/ep).
+    - 1080p preset 4 com 4 vCPUs ~ 1.15x a 2.40x do tempo real (+ busca nativa 15% com short-circuit).
     - Escala sublinearmente com vCPUs (SVT-AV1 aproveita bem até ~8-12 threads) e com resolução/preset.
     """
     if num_episodios_restantes <= 0 or total_video_sec <= 0:
@@ -209,13 +208,13 @@ def estimar_tempo_reencode_segundos(
     sec_per_vid_otimista = (1.15 * res_factor * preset_factor) / cpu_speedup
     sec_per_vid_conservador = (2.40 * res_factor * preset_factor) / cpu_speedup
 
-    # Overhead do ab-av1 crf-search (~4 a 6 testes curtos por episódio).
-    ab_otimista = num_episodios_restantes * max(45.0, (90.0 * res_factor * preset_factor) / cpu_speedup)
-    ab_conservador = num_episodios_restantes * max(90.0, (210.0 * res_factor * preset_factor) / cpu_speedup)
+    # Overhead da busca nativa (~15% de amostragem x ~2 a 3.5 equivalentes após short-circuit).
+    busca_otimista = total_video_sec * 0.30 * sec_per_vid_otimista
+    busca_conservador = total_video_sec * 0.55 * sec_per_vid_conservador
 
     return (
-        total_video_sec * sec_per_vid_otimista + ab_otimista,
-        total_video_sec * sec_per_vid_conservador + ab_conservador,
+        total_video_sec * sec_per_vid_otimista + busca_otimista,
+        total_video_sec * sec_per_vid_conservador + busca_conservador,
     )
 
 
@@ -259,11 +258,9 @@ def _suporta_tar_sort_name() -> bool:
         return False
 
 
-def verificar_dependencias_reencode(*, exigir_ab_av1: bool = True) -> None:
-    """Verifica se tar, gpg, ffmpeg, ffprobe (e ab-av1) estão disponíveis no PATH."""
+def verificar_dependencias_reencode() -> None:
+    """Verifica se tar, gpg, ffmpeg e ffprobe estão disponíveis no PATH."""
     obrigatorios = ["tar", "gpg", "ffmpeg", "ffprobe"]
-    if exigir_ab_av1:
-        obrigatorios.append("ab-av1")
     faltando = [cmd for cmd in obrigatorios if shutil.which(cmd) is None]
     if faltando:
         raise RuntimeError(
@@ -1062,7 +1059,7 @@ def processar_tar_anime(
     *,
     force: bool = False,
     logger: logging.Logger | None = None,
-    ab_av1_runner: Callable[[Path, EncodeConfig, Path], AbAv1SearchResult] = run_ab_av1_crf_search,
+    crf_search_runner: Callable[[Path, EncodeConfig, Path], CrfSearchResult] | None = None,
     ffmpeg_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     probe_fn: Callable[[Path], MediaInfo] = probe_media,
 ) -> TarResult:
@@ -1335,7 +1332,7 @@ def processar_tar_anime(
                 config=config,
                 rel_saida_override=rel_saida_map[rel_origem],
                 logger=log,
-                ab_av1_runner=ab_av1_runner,
+                crf_search_runner=crf_search_runner,
                 ffmpeg_runner=ffmpeg_runner,
                 probe_fn=probe_fn,
             )
@@ -1439,7 +1436,7 @@ def processar_tar_anime(
         motivo_tar_nc: str | None = None
         if reencodados_count == 0:
             motivo_tar_nc = (
-                "Nenhum episódio obteve redução de tamanho após análise (ab-av1 / áudio)."
+                "Nenhum episódio obteve redução de tamanho após análise (busca VMAF / áudio)."
             )
         elif ganho_conteudo_bytes <= 0 or ganho_conteudo_pct < config.min_tar_saving_percent:
             motivo_tar_nc = (
@@ -1573,10 +1570,19 @@ def processar_tar_anime(
                 "ganho_conteudo_bytes": ganho_conteudo_bytes,
                 "ganho_conteudo_percent": ganho_conteudo_pct,
                 "parametros": {
+                    "motor_busca_crf": "nativo_vmaf_harmonico_pior_amostra",
                     "encoder_video": "libsvtav1",
                     "pix_fmt": config.pix_fmt,
                     "preset": config.preset,
                     "min_vmaf": config.min_vmaf,
+                    "min_crf": config.min_crf,
+                    "max_crf": config.max_crf,
+                    "svt_params": config.svt_params,
+                    "sample_percent": config.sample_percent,
+                    "sample_duration_sec": config.sample_duration_sec,
+                    "min_samples": config.min_samples,
+                    "max_samples": config.max_samples,
+                    "vmaf_model": config.vmaf_model or "auto (vmaf_v0.6.1 / vmaf_4k_v0.6.1)",
                     "max_encoded_percent": config.max_encoded_percent,
                     "audio_bitrate_stereo_kbps": config.audio_bitrate_stereo_kbps,
                     "audio_bitrate_surround_kbps": config.audio_bitrate_surround_kbps,
@@ -1629,7 +1635,7 @@ def executar_reencode_lote(
     force: bool = False,
     dry_run: bool = False,
     logger: logging.Logger | None = None,
-    ab_av1_runner: Callable[[Path, EncodeConfig, Path], AbAv1SearchResult] = run_ab_av1_crf_search,
+    crf_search_runner: Callable[[Path, EncodeConfig, Path], CrfSearchResult] | None = None,
     ffmpeg_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     probe_fn: Callable[[Path], MediaInfo] = probe_media,
 ) -> ReencodeBatchSummary:
@@ -1641,8 +1647,7 @@ def executar_reencode_lote(
         raise FileNotFoundError(f"Pasta de entrada não encontrada: '{dir_entrada}'.")
 
     if not dry_run:
-        exigir_ab_av1 = ab_av1_runner is run_ab_av1_crf_search
-        verificar_dependencias_reencode(exigir_ab_av1=exigir_ab_av1)
+        verificar_dependencias_reencode()
         if not passphrase:
             raise RuntimeError("Passphrase obrigatória fora do modo --dry-run.")
 
@@ -1652,7 +1657,11 @@ def executar_reencode_lote(
     )
 
     if apenas:
-        filtros = {f.removesuffix(".tar.gpg").lower() for f in apenas}
+        filtros = {
+            f.strip().removesuffix(".tar.gpg").removesuffix(".tar").lower()
+            for f in apenas
+            if f.strip()
+        }
         tars = [p for p in tars if p.name[: -len(".tar.gpg")].lower() in filtros]
 
     if not tars:
@@ -1715,7 +1724,7 @@ def executar_reencode_lote(
                 config=config,
                 force=force,
                 logger=log,
-                ab_av1_runner=ab_av1_runner,
+                crf_search_runner=crf_search_runner,
                 ffmpeg_runner=ffmpeg_runner,
                 probe_fn=probe_fn,
             )

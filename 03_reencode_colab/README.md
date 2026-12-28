@@ -1,16 +1,16 @@
-# Módulo 03 — Reencode AV1 (`ab-av1`) + Opus no Google Colab
+# Módulo 03 — Reencode AV1 (Busca Nativa VMAF) + Opus no Google Colab
 
-Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, executa `ab-av1` para decidir o CRF ideal de cada episódio (SVT-AV1 10-bit), converte áudio para Opus, mantém **checkpoint criptografado por episódio** (para sobreviver a quedas de sessão do Colab), empacota em `.tar` puro + GPG AES-256 e salva em `Animes/reencodados`.
+Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, executa uma **busca binária nativa de CRF** (`ffmpeg` + `libsvtav1` 10-bit `tune=0` + `libvmaf`) exigindo **piso VMAF harmônico >= 95 em todas as amostras**, converte áudio para Opus, mantém **checkpoint criptografado por episódio** (para sobreviver a quedas de sessão do Colab), empacota em `.tar` puro + GPG AES-256 e salva em `Animes/reencodados`.
 
 ## Como funciona por `.tar.gpg`
 
 1. **Idempotência**: pula automaticamente animes já presentes em `Animes/reencodados/<Anime>.tar.gpg` + `.meta.json`, ou já marcados em `<Anime>.nao_compensou.json` (use `--force` para reprocessar). `Animes/original` nunca é alterado.
-2. **Descriptografia em streaming e diagnóstico inicial**: extrai o `.tar.gpg` direto para o disco local rápido (`/content/work_reencode`) usando a senha `ANIME_CRYPTO_PASSPHRASE` do `.env`, percorre recursivamente todas as subpastas (preservando a hierarquia completa no `.tar.gpg` final e evitando colisões de saída na mesma subpasta), exibe resumo do ambiente (CPU, RAM, GPU, espaço livre), faz um raio-X agrupado por subpasta (codecs, resoluções, checkpoints e estimativa de tempo ponderada por duração × resolução) e mostra o progresso em tempo real do `ab-av1` e do `ffmpeg`.
-3. **Decisão por episódio (`encoder.py`)**:
+2. **Descriptografia em streaming e diagnóstico inicial**: extrai o `.tar.gpg` direto para o disco local rápido (`/content/work_reencode`) usando a senha `ANIME_CRYPTO_PASSPHRASE` do `.env`, percorre recursivamente todas as subpastas (preservando a hierarquia completa no `.tar.gpg` final e evitando colisões de saída na mesma subpasta), exibe resumo do ambiente (CPU, RAM, GPU, espaço livre), faz um raio-X agrupado por subpasta (codecs, resoluções, checkpoints e estimativa de tempo ponderada por duração × resolução) e mostra o progresso em tempo real da busca de CRF e do `ffmpeg`.
+3. **Decisão por episódio (`crf_search.py` + `encoder.py`)**:
    - **Vídeo**:
      - Se já for AV1, pula o reencode de vídeo e registra aviso.
-     - Caso contrário, roda `ab-av1 crf-search` com `libsvtav1` 10-bit (`yuv420p10le`), `preset 4`, `--min-vmaf 95` e `--max-encoded-percent 95` (todos configuráveis).
-     - Se `ab-av1` não conseguir VMAF >= 95 dentro do limite de 95% do tamanho original, registra o **motivo exato** nos avisos, copia o stream de vídeo original (`-c:v copy`) e converte apenas o áudio.
+     - Caso contrário, roda a busca binária nativa (`libsvtav1` 10-bit `yuv420p10le`, `preset 4`, `--svt-params tune=0`, faixa CRF `14..35`, `--min-vmaf 95`, `--max-encoded-percent 95`, amostragem proporcional de **15%** em trechos de **12s**, mín. 4 / máx. 36 amostras, com *short-circuit* e ordenação adaptativa das amostras mais difíceis).
+     - Exige que **todas as amostras** atinjam **VMAF harmônico >= 95** (modelo `vmaf_v0.6.1`, ou `vmaf_4k_v0.6.1` automático acima de 1440p) dentro do limite de 95% do tamanho do stream de vídeo original; caso contrário, registra o **motivo exato** nos avisos, copia o stream de vídeo original (`-c:v copy`) e converte apenas o áudio.
    - **Áudio e Container (MKV)**:
      - Preserva **todas** as faixas de áudio, legendas (`.ass`/`.srt`/PGS), fontes embutidas (`attachments`), capítulos e arquivos auxiliares (`.nfo`, capas, legendas externas).
      - Converte cada faixa para **Opus 160k** (mono/stereo <= 2 canais) ou **Opus 256k** (5.1+ / > 2 canais); faixas que já estiverem em Opus <= alvo são copiadas sem perda.
@@ -34,11 +34,12 @@ Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, ex
 2. Abra `03_reencode_colab/colab_reencode.ipynb` no Google Colab (via GitHub ou subindo o `.ipynb` para o Drive).
 3. Execute as células em ordem:
    - Célula 1: monta o Drive.
-   - Célula 2: instala `gpg`, `ffmpeg` (com `libsvtav1` + `libvmaf` + `libopus`) e `ab-av1`.
+   - Célula 2: instala `gpg` e `ffmpeg` (com `libsvtav1` + `libvmaf` + `libopus`).
    - Célula 3: clona o repositório (ou aponta para uma cópia no Drive).
    - Célula 4: ajusta os parâmetros e roda `--dry-run`.
-   - Célula 5: executa o reencode completo.
-   - Célula 6: exibe o relatório consolidado `relatorio_reencode.md`.
+   - Célula 5: teste dedicado com `[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo].tar`.
+   - Célula 6: executa o reencode completo.
+   - Célula 7: exibe o relatório consolidado `relatorio_reencode.md`.
 
 ## Uso via CLI (Colab ou qualquer Linux local)
 
@@ -51,6 +52,13 @@ python3 03_reencode_colab/main.py \
   --env /content/drive/MyDrive/Animes/.env \
   --preset 4 \
   --min-vmaf 95 \
+  --min-crf 14 \
+  --max-crf 35 \
+  --svt-params tune=0 \
+  --sample-percent 15 \
+  --sample-duration 12 \
+  --min-samples 4 \
+  --max-samples 36 \
   --max-encoded-percent 95 \
   --audio-bitrate-stereo 160 \
   --audio-bitrate-surround 256

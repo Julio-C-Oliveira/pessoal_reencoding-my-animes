@@ -40,10 +40,16 @@ class EpisodeInfo:
     indice: int
     caminho_relativo: str
     tamanho_bytes: int | None = None
+    caminho_relativo_origem: str | None = None
+    tamanho_original_bytes: int | None = None
     acao_video: str | None = None
+    codec_video_antes: str | None = None
     codec_video: str | None = None
     crf: float | None = None
     vmaf: float | None = None
+    vmaf_pior_amostra: float | None = None
+    vmaf_medio: float | None = None
+    vmaf_p5: float | None = None
     ganho_percent: float | None = None
 
 
@@ -53,6 +59,7 @@ class AnimeDetails:
 
     anime: RemoteAnime
     nome_pasta: str
+    arquivo_original: str | None = None
     sha256_esperado: str | None = None
     ganho_tar_percent: float | None = None
     episodios: list[EpisodeInfo] = field(default_factory=list)
@@ -73,6 +80,28 @@ class DownloadResult:
     interrompido_antecipadamente: bool = False
     integridade_verificada: bool = False
     episodio_alvo: str | None = None
+
+
+@dataclass
+class ComparisonResult:
+    """Resumo do download comparativo (episódio original + episódio reencodado)."""
+
+    anime_reencodado: RemoteAnime
+    anime_original: RemoteAnime
+    pasta_comparacao: Path
+    resultado_original: DownloadResult
+    resultado_reencodado: DownloadResult
+    episodio_info: EpisodeInfo | None = None
+
+    @property
+    def arquivo_original(self) -> Path | None:
+        arquivos = self.resultado_original.arquivos_extraidos or self.resultado_original.arquivos_pulados
+        return arquivos[0] if arquivos else None
+
+    @property
+    def arquivo_reencodado(self) -> Path | None:
+        arquivos = self.resultado_reencodado.arquivos_extraidos or self.resultado_reencodado.arquivos_pulados
+        return arquivos[0] if arquivos else None
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -135,6 +164,35 @@ def listar_animes_reencodados(
     return folder_id, animes
 
 
+def buscar_anime_original(
+    client: Any,
+    pasta_original: list[str],
+    nome_arquivo_tar: str,
+) -> RemoteAnime | None:
+    """Localiza o .tar.gpg original correspondente em Animes/original no Google Drive."""
+    folder_id = client.find_folder_path(pasta_original)
+    if folder_id is None:
+        return None
+
+    item = client.find_item_in_folder(nome_arquivo_tar, folder_id)
+    if item is None:
+        return None
+
+    nome_arquivo = str(item.get("name") or nome_arquivo_tar)
+    nome_base = nome_arquivo[:-len(".tar.gpg")] if nome_arquivo.endswith(".tar.gpg") else nome_arquivo
+    raw_size = item.get("size")
+    size_bytes = int(raw_size) if raw_size is not None else 0
+    return RemoteAnime(
+        nome_base=nome_base,
+        arquivo_tar=nome_arquivo,
+        drive_file_id=str(item["id"]),
+        size_bytes=size_bytes,
+        md5_checksum=str(item.get("md5Checksum") or "").lower(),
+        modified_time=str(item["modifiedTime"]) if item.get("modifiedTime") else None,
+        meta_file_id=None,
+    )
+
+
 def _normalizar_rel_posix(raw: str) -> str:
     cleaned = raw.replace("\\", "/").strip()
     while cleaned.startswith("./"):
@@ -164,6 +222,12 @@ def carregar_detalhes_anime(
         return AnimeDetails(anime=anime, nome_pasta=anime.nome_base)
 
     nome_pasta = str(meta.get("nome_pasta") or anime.nome_base)
+    arq_orig_raw = meta.get("arquivo_original")
+    arquivo_original = (
+        str(arq_orig_raw).strip()
+        if isinstance(arq_orig_raw, str) and arq_orig_raw.strip()
+        else anime.arquivo_tar
+    )
     sha256_raw = meta.get("sha256_criptografado")
     sha256_esperado = str(sha256_raw).lower() if isinstance(sha256_raw, str) and sha256_raw else None
 
@@ -186,19 +250,37 @@ def carregar_detalhes_anime(
                 rel_saida = ep.get("arquivo_relativo_saida") or ep.get("arquivo_relativo_origem")
                 if not isinstance(rel_saida, str) or not rel_saida.strip():
                     continue
+                rel_orig_raw = ep.get("arquivo_relativo_origem")
+                rel_origem = (
+                    _normalizar_rel_posix(rel_orig_raw)
+                    if isinstance(rel_orig_raw, str) and rel_orig_raw.strip()
+                    else _normalizar_rel_posix(rel_saida)
+                )
                 tam = ep.get("tamanho_final_bytes")
+                tam_orig = ep.get("tamanho_original_bytes")
                 crf = ep.get("crf_escolhido")
+                vmaf_pior = ep.get("vmaf_pior_amostra_harmonico")
+                vmaf_med = ep.get("vmaf_medio")
+                vmaf_p5 = ep.get("vmaf_p5")
                 vmaf = ep.get("vmaf_estimado")
+                if vmaf is None:
+                    vmaf = vmaf_pior
                 ganho = ep.get("ganho_percent")
                 episodios.append(
                     EpisodeInfo(
                         indice=idx,
                         caminho_relativo=_normalizar_rel_posix(rel_saida),
                         tamanho_bytes=int(tam) if isinstance(tam, (int, float)) else None,
+                        caminho_relativo_origem=rel_origem,
+                        tamanho_original_bytes=int(tam_orig) if isinstance(tam_orig, (int, float)) else None,
                         acao_video=str(ep["acao_video"]) if ep.get("acao_video") else None,
+                        codec_video_antes=str(ep["codec_video_antes"]) if ep.get("codec_video_antes") else None,
                         codec_video=str(ep["codec_video_depois"]) if ep.get("codec_video_depois") else None,
                         crf=float(crf) if isinstance(crf, (int, float)) else None,
                         vmaf=float(vmaf) if isinstance(vmaf, (int, float)) else None,
+                        vmaf_pior_amostra=float(vmaf_pior) if isinstance(vmaf_pior, (int, float)) else None,
+                        vmaf_medio=float(vmaf_med) if isinstance(vmaf_med, (int, float)) else None,
+                        vmaf_p5=float(vmaf_p5) if isinstance(vmaf_p5, (int, float)) else None,
                         ganho_percent=float(ganho) if isinstance(ganho, (int, float)) else None,
                     )
                 )
@@ -206,6 +288,7 @@ def carregar_detalhes_anime(
     return AnimeDetails(
         anime=anime,
         nome_pasta=nome_pasta,
+        arquivo_original=arquivo_original,
         sha256_esperado=sha256_esperado,
         ganho_tar_percent=ganho_tar_percent,
         episodios=episodios,
@@ -308,6 +391,12 @@ def _escrever_membro_atomico(
         raise
 
 
+def _aplicar_sufixo_arquivo(rel_path: Path, sufixo: str | None) -> Path:
+    if not sufixo:
+        return rel_path
+    return rel_path.with_name(f"{rel_path.stem}{sufixo}{rel_path.suffix}")
+
+
 def baixar_e_extrair_streaming(
     client: Any,
     detalhes: AnimeDetails,
@@ -317,6 +406,8 @@ def baixar_e_extrair_streaming(
     episodio_alvo: str | None = None,
     episodio_tamanho_esperado: int | None = None,
     match_substring: bool = False,
+    subpasta_destino_extra: str | None = None,
+    sufixo_nome_arquivo: str | None = None,
     force: bool = False,
     logger: logging.Logger | None = None,
     on_download_progress: Callable[[int, int], None] | None = None,
@@ -332,13 +423,16 @@ def baixar_e_extrair_streaming(
     anime = detalhes.anime
     modo = "episodio" if episodio_alvo is not None else "todos"
     destino_anime = dir_destino / anime.nome_base
+    if subpasta_destino_extra:
+        destino_anime = destino_anime / subpasta_destino_extra
     destino_anime_resolved = destino_anime.resolve(strict=False)
 
     # Atalho: se é 1 episódio conhecido e já existe íntegro no disco local (sem --force), evita baixar!
     if episodio_alvo is not None and not match_substring and not force:
         alvo_rel = _extrair_caminho_seguro(episodio_alvo, root_prefix=None)
         if alvo_rel is not None:
-            candidato_local = destino_anime / alvo_rel
+            alvo_rel_com_sufixo = _aplicar_sufixo_arquivo(alvo_rel, sufixo_nome_arquivo)
+            candidato_local = destino_anime / alvo_rel_com_sufixo
             if candidato_local.is_file():
                 tam_local = candidato_local.stat().st_size
                 if episodio_tamanho_esperado is None or tam_local == episodio_tamanho_esperado:
@@ -503,7 +597,12 @@ def baixar_e_extrair_streaming(
                     if rel_path is None:
                         continue
 
-                    target_path = destino_anime / rel_path
+                    rel_destino = (
+                        _aplicar_sufixo_arquivo(rel_path, sufixo_nome_arquivo)
+                        if (modo == "episodio" and sufixo_nome_arquivo)
+                        else rel_path
+                    )
+                    target_path = destino_anime / rel_destino
                     target_resolved = target_path.resolve(strict=False)
                     if destino_anime_resolved not in target_resolved.parents and target_resolved != destino_anime_resolved:
                         log.warning("Caminho ignorado por segurança no tar: %s", member.name)
@@ -702,3 +801,89 @@ def baixar_e_extrair_streaming(
             os.close(r_fd)
         if w_fd >= 0:
             os.close(w_fd)
+
+
+def baixar_comparacao_episodio(
+    client: Any,
+    detalhes: AnimeDetails,
+    pasta_original: list[str],
+    dir_destino: Path,
+    passphrase: str,
+    *,
+    episodio_reencodado: str,
+    episodio_original: str | None = None,
+    tamanho_reencodado_esperado: int | None = None,
+    tamanho_original_esperado: int | None = None,
+    episodio_info: EpisodeInfo | None = None,
+    match_substring: bool = False,
+    force: bool = False,
+    logger: logging.Logger | None = None,
+) -> ComparisonResult:
+    """Baixa o episódio ORIGINAL e o REENCODADO lado a lado em <destino>/<Anime>/comparacao/."""
+    log = logger or logging.getLogger("reencoding_animes.download")
+    pasta_orig_label = "/".join(pasta_original)
+    nome_tar_orig = detalhes.arquivo_original or detalhes.anime.arquivo_tar
+
+    original_remote = buscar_anime_original(client, pasta_original, nome_tar_orig)
+    if original_remote is None:
+        raise FileNotFoundError(
+            f"Pacote original '{nome_tar_orig}' não encontrado em '{pasta_orig_label}' no Google Drive. "
+            "Verifique --pasta-original ou se o arquivo original ainda está na conta."
+        )
+
+    # Garante que ambos os arquivos sejam salvos sob a mesma pasta <Anime>/comparacao/.
+    original_para_destino = RemoteAnime(
+        nome_base=detalhes.anime.nome_base,
+        arquivo_tar=original_remote.arquivo_tar,
+        drive_file_id=original_remote.drive_file_id,
+        size_bytes=original_remote.size_bytes,
+        md5_checksum=original_remote.md5_checksum,
+        modified_time=original_remote.modified_time,
+        meta_file_id=None,
+    )
+    detalhes_original = AnimeDetails(
+        anime=original_para_destino,
+        nome_pasta=detalhes.nome_pasta,
+    )
+
+    alvo_orig = episodio_original or episodio_reencodado
+    pasta_comparacao = dir_destino / detalhes.anime.nome_base / "comparacao"
+
+    log.info("\n[1/2] Baixando episódio ORIGINAL de '%s/%s'...", pasta_orig_label, original_remote.arquivo_tar)
+    res_orig = baixar_e_extrair_streaming(
+        client=client,
+        detalhes=detalhes_original,
+        dir_destino=dir_destino,
+        passphrase=passphrase,
+        episodio_alvo=alvo_orig,
+        episodio_tamanho_esperado=tamanho_original_esperado,
+        match_substring=match_substring,
+        subpasta_destino_extra="comparacao",
+        sufixo_nome_arquivo="__ORIGINAL",
+        force=force,
+        logger=log,
+    )
+
+    log.info("\n[2/2] Baixando episódio REENCODADO de '%s'...", detalhes.anime.arquivo_tar)
+    res_reenc = baixar_e_extrair_streaming(
+        client=client,
+        detalhes=detalhes,
+        dir_destino=dir_destino,
+        passphrase=passphrase,
+        episodio_alvo=episodio_reencodado,
+        episodio_tamanho_esperado=tamanho_reencodado_esperado,
+        match_substring=match_substring,
+        subpasta_destino_extra="comparacao",
+        sufixo_nome_arquivo="__REENCODADO",
+        force=force,
+        logger=log,
+    )
+
+    return ComparisonResult(
+        anime_reencodado=detalhes.anime,
+        anime_original=original_remote,
+        pasta_comparacao=pasta_comparacao,
+        resultado_original=res_orig,
+        resultado_reencodado=res_reenc,
+        episodio_info=episodio_info,
+    )
