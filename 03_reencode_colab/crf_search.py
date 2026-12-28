@@ -199,14 +199,16 @@ def parse_libvmaf_json(json_path: Path) -> tuple[float, float, float, list[float
     return harmonic_val, mean_val, min_val, frame_scores
 
 
-def _escape_ffmpeg_filter_path(path: Path) -> str:
+def _escape_ffmpeg_filter_path(path: Path | str) -> str:
     """Escapa caracteres especiais de caminho para uso no filtergraph -lavfi do ffmpeg."""
-    text = path.as_posix()
+    text = path.as_posix() if isinstance(path, Path) else str(path)
     text = text.replace("\\", "\\\\")
     text = text.replace(":", "\\:")
     text = text.replace("'", "\\'")
     text = text.replace(",", "\\,")
     text = text.replace(";", "\\;")
+    text = text.replace("[", "\\[")
+    text = text.replace("]", "\\]")
     return text
 
 
@@ -360,7 +362,7 @@ def build_sample_encode_command(
 def build_libvmaf_command(
     enc_path: Path,
     ref_path: Path,
-    json_path: Path,
+    json_path: Path | str,
     *,
     model_version: str,
     n_threads: int,
@@ -402,14 +404,16 @@ def avaliar_amostra_ffmpeg(
 ) -> SampleEvalResult:
     """Encoda uma amostra com libsvtav1 no CRF dado e mede VMAF harmônico via libvmaf JSON."""
     iter_dir.mkdir(parents=True, exist_ok=True)
-    enc_path = iter_dir / f"enc_{ref.index:02d}_crf{crf}.mkv"
-    json_path = iter_dir / f"vmaf_{ref.index:02d}_crf{crf}.json"
+    enc_path = (iter_dir / f"enc_{ref.index:02d}_crf{crf}.mkv").resolve()
+    ref_abs = ref.path.resolve()
+    json_name = f"vmaf_{ref.index:02d}_crf{crf}.json"
+    json_path = iter_dir / json_name
 
     env = os.environ.copy()
     env.setdefault("SVT_LOG", "1")
 
     try:
-        enc_cmd = build_sample_encode_command(ref.path, enc_path, crf, config)
+        enc_cmd = build_sample_encode_command(ref_abs, enc_path, crf, config)
         proc_enc = subprocess.run(enc_cmd, capture_output=True, text=True, check=False, env=env)
         if proc_enc.returncode != 0 or not enc_path.is_file() or enc_path.stat().st_size == 0:
             err = (proc_enc.stderr or "").strip() or "sem detalhes"
@@ -417,14 +421,22 @@ def avaliar_amostra_ffmpeg(
 
         enc_bytes = enc_path.stat().st_size
 
+        # Passa apenas o nome simples do JSON com cwd=iter_dir para evitar qualquer conflito
+        # de parser do AVFilterGraph com colchetes/espaços/aspas no caminho do anime.
         vmaf_cmd = build_libvmaf_command(
             enc_path,
-            ref.path,
-            json_path,
+            ref_abs,
+            json_name,
             model_version=model_version,
             n_threads=n_threads,
         )
-        proc_vmaf = subprocess.run(vmaf_cmd, capture_output=True, text=True, check=False)
+        proc_vmaf = subprocess.run(
+            vmaf_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=str(iter_dir),
+        )
         if proc_vmaf.returncode != 0 or not json_path.is_file():
             err = (proc_vmaf.stderr or "").strip() or "sem detalhes"
             raise RuntimeError(f"ffmpeg (libvmaf) falhou na amostra #{ref.index + 1} (CRF {crf}): {err}")

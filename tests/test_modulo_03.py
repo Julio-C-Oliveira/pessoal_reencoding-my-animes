@@ -270,8 +270,10 @@ class TestModulo03Unit(unittest.TestCase):
 
     def test_integracao_real_ffmpeg_libsvtav1_e_libvmaf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            vid = root / "ep_real.mkv"
+            # Usa nome real com colchetes, espaços e '+' para garantir compatibilidade com AVFilterGraph
+            root = Path(tmp) / "[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo]"
+            root.mkdir(parents=True)
+            vid = root / "[Aenianos]_Amagi_Brilliant_Park_01_[1920x1080].mkv"
             _gerar_video_teste_mkv(vid, audio_codec="pcm_s16le", duration_sec=2, incluir_legenda=False)
             cfg = EncodeConfig(
                 preset=8,
