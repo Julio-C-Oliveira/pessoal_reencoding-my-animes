@@ -15,6 +15,7 @@ from crf_search import (
     DEFAULT_MAX_SAMPLES,
     DEFAULT_MIN_CRF,
     DEFAULT_MIN_SAMPLES,
+    DEFAULT_MIN_VMAF_P5,
     DEFAULT_SAMPLE_DURATION_SEC,
     DEFAULT_SAMPLE_PERCENT,
     CrfSearchResult,
@@ -34,6 +35,7 @@ class EncodeConfig:
     preset: int = 4
     pix_fmt: str = "yuv420p10le"
     min_vmaf: float = 95.0
+    min_vmaf_p5: float = DEFAULT_MIN_VMAF_P5
     max_encoded_percent: float = 95.0
     min_crf: int = DEFAULT_MIN_CRF
     max_crf: int = DEFAULT_MAX_CRF
@@ -101,6 +103,7 @@ class EpisodeReport:
     legendas_preservadas: int
     anexos_fontes_preservados: int
     vmaf_pior_amostra_harmonico: float | None = None
+    vmaf_pior_amostra_p5: float | None = None
     vmaf_medio: float | None = None
     vmaf_p5: float | None = None
     amostras_avaliadas: int | None = None
@@ -474,13 +477,15 @@ def processar_episodio(
         avisos.append(motivo_video_skip)
         log.info("  %s: %s", rel_origem_str, motivo_video_skip)
     else:
+        p5_cfg_txt = f", piso P5>={config.min_vmaf_p5:g}" if config.min_vmaf_p5 > 0 else ""
         log.info(
-            "  %s: buscando CRF nativo (preset=%d, CRF %d..%d, piso harmônico>=%g, max=%g%%, svt=%s)...",
+            "  %s: buscando CRF nativo (preset=%d, CRF %d..%d, piso harmônico>=%g%s, max=%g%%, svt=%s)...",
             rel_origem_str,
             config.preset,
             config.min_crf,
             config.max_crf,
             config.min_vmaf,
+            p5_cfg_txt,
             config.max_encoded_percent,
             config.svt_params or "padrão",
         )
@@ -504,10 +509,12 @@ def processar_episodio(
             extras_vmaf: list[str] = []
             if piso_val is not None:
                 extras_vmaf.append(f"piso harmônico={piso_val:.2f}")
+            if search_result.vmaf_pior_amostra_p5 is not None:
+                extras_vmaf.append(f"pior P5={search_result.vmaf_pior_amostra_p5:.2f}")
             if search_result.vmaf_medio is not None:
                 extras_vmaf.append(f"média={search_result.vmaf_medio:.2f}")
             if search_result.vmaf_p5 is not None:
-                extras_vmaf.append(f"P5={search_result.vmaf_p5:.2f}")
+                extras_vmaf.append(f"P5 global={search_result.vmaf_p5:.2f}")
             if search_result.predicted_percent is not None:
                 extras_vmaf.append(f"estimado={search_result.predicted_percent:.1f}%")
             log.info(
@@ -555,6 +562,7 @@ def processar_episodio(
             crf_escolhido=None,
             vmaf_estimado=piso_vmaf_report,
             vmaf_pior_amostra_harmonico=search_result.vmaf_pior_amostra_harmonico if search_result else None,
+            vmaf_pior_amostra_p5=search_result.vmaf_pior_amostra_p5 if search_result else None,
             vmaf_medio=search_result.vmaf_medio if search_result else None,
             vmaf_p5=search_result.vmaf_p5 if search_result else None,
             amostras_avaliadas=search_result.amostras_avaliadas if search_result else None,
@@ -638,6 +646,7 @@ def processar_episodio(
             crf_escolhido=search_result.crf if (encode_video_av1 and search_result) else None,
             vmaf_estimado=piso_vmaf_report,
             vmaf_pior_amostra_harmonico=search_result.vmaf_pior_amostra_harmonico if search_result else None,
+            vmaf_pior_amostra_p5=search_result.vmaf_pior_amostra_p5 if search_result else None,
             vmaf_medio=search_result.vmaf_medio if search_result else None,
             vmaf_p5=search_result.vmaf_p5 if search_result else None,
             amostras_avaliadas=search_result.amostras_avaliadas if search_result else None,

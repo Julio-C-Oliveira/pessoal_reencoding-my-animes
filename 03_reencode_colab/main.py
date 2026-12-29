@@ -87,6 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Piso mínimo de VMAF harmônico exigido em TODAS as amostras (padrão: 95.0).",
     )
     parser.add_argument(
+        "--min-vmaf-p5",
+        type=float,
+        default=93.0,
+        help="Piso mínimo de P5 (5%% piores frames) exigido em TODAS as amostras (padrão: 93.0; 0 desativa).",
+    )
+    parser.add_argument(
         "--max-encoded-percent",
         type=float,
         default=95.0,
@@ -244,6 +250,9 @@ def run_cli(
     if args.min_samples < 1 or args.max_samples < args.min_samples:
         logger.error("Parâmetros inválidos: use 1 <= --min-samples <= --max-samples.")
         return 1
+    if not (0.0 <= args.min_vmaf_p5 <= 100.0):
+        logger.error("Valor inválido para --min-vmaf-p5 (%g). Use um número entre 0 e 100.", args.min_vmaf_p5)
+        return 1
 
     passphrase: str | None = None
     try:
@@ -266,6 +275,7 @@ def run_cli(
     config = EncodeConfig(
         preset=args.preset,
         min_vmaf=args.min_vmaf,
+        min_vmaf_p5=args.min_vmaf_p5,
         max_encoded_percent=args.max_encoded_percent,
         min_crf=args.min_crf,
         max_crf=args.max_crf,
@@ -309,9 +319,11 @@ def run_cli(
         config.max_crf,
         config.svt_params or "padrão",
     )
+    p5_banner = f" | piso P5 >= {config.min_vmaf_p5:g}" if config.min_vmaf_p5 > 0 else ""
     logger.info(
-        "  Busca VMAF       : piso harmônico pior amostra >= %g | max=%g%% | %g%% (%gs, %d..%d amostras) | modelo=%s",
+        "  Busca VMAF       : piso harmônico pior amostra >= %g%s | max=%g%% | %g%% (%gs, %d..%d amostras) | modelo=%s",
         config.min_vmaf,
+        p5_banner,
         config.max_encoded_percent,
         config.sample_percent,
         config.sample_duration_sec,

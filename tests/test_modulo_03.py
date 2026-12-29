@@ -268,6 +268,105 @@ class TestModulo03Unit(unittest.TestCase):
         # Tentativa seguinte que falha (CRF 21) deve falhar logo na 1ª amostra (#4) -> 1 amostra só!
         self.assertEqual(chamadas_por_crf[21], [4])
 
+    def test_busca_binaria_trava_p5_por_amostra_short_circuit_e_desativacao(self) -> None:
+        # Amostra #3 sempre passa no harmônico (>= 95.5), mas tem rajada de ação onde P5 cai < 93 acima de CRF 22!
+        def fake_extractor(_input, windows, ref_dir, _info, **_kw):
+            return [
+                SampleReference(
+                    index=w.index,
+                    start_sec=w.start_sec,
+                    duration_sec=w.duration_sec,
+                    path=ref_dir / f"ref_{w.index:02d}.mkv",
+                    ref_bytes=100_000,
+                )
+                for w in windows
+            ]
+
+        chamadas_por_crf: dict[int, list[int]] = {}
+
+        def fake_evaluator(ref: SampleReference, crf: int, _cfg, _iter_dir, **_kw) -> SampleEvalResult:
+            chamadas_por_crf.setdefault(crf, []).append(ref.index)
+            hm = 97.5 - 0.05 * crf  # Mesmo em CRF 35 dá 95.75 (sempre >= 95!)
+            if ref.index == 3:
+                sample_p5 = 104.0 - 0.50 * crf  # CRF 22 -> 93.0; CRF 23 -> 92.5 (< 93)
+            else:
+                sample_p5 = 97.0 - 0.05 * crf
+            enc_bytes = int(100_000 * max(0.25, 1.0 - 0.015 * crf))
+            return SampleEvalResult(
+                index=ref.index,
+                ref_bytes=ref.ref_bytes,
+                enc_bytes=enc_bytes,
+                harmonic_mean=hm,
+                mean=hm + 0.3,
+                min_score=sample_p5 - 1.0,
+                frame_scores=[sample_p5, hm, hm + 0.5],
+                p5=sample_p5,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dummy_vid = root / "ep_p5.mkv"
+            dummy_vid.write_bytes(b"x" * 1000)
+            from media_probe import MediaInfo, VideoStreamInfo
+
+            fake_info = MediaInfo(
+                path=dummy_vid,
+                file_size_bytes=1_000_000,
+                format_name="matroska",
+                duration_sec=600.0,
+                video_streams=[VideoStreamInfo(0, "h264", 1920, 1080, "yuv420p", 8, 5_000_000, 600.0)],
+                audio_streams=[],
+                subtitle_count=0,
+                attachment_count=0,
+            )
+
+            # Com min_vmaf_p5=93.0 -> deve travar em CRF 22 e abortar cedo na amostra #3
+            cfg_com_p5 = EncodeConfig(
+                min_crf=14,
+                max_crf=35,
+                min_vmaf=95.0,
+                min_vmaf_p5=93.0,
+                max_encoded_percent=95.0,
+                min_samples=6,
+                max_samples=6,
+            )
+            res_p5 = run_native_crf_search(
+                dummy_vid,
+                cfg_com_p5,
+                root / "tmp1",
+                orig_info=fake_info,
+                sample_extractor=fake_extractor,
+                sample_evaluator=fake_evaluator,
+            )
+            self.assertTrue(res_p5.sucesso)
+            self.assertEqual(res_p5.crf, 22)
+            self.assertAlmostEqual(res_p5.vmaf_pior_amostra_p5 or 0.0, 93.0, places=2)
+            # CRF 24 falhou na amostra #3 (short-circuit: não avaliou #4 e #5)
+            self.assertEqual(chamadas_por_crf[24], [0, 1, 2, 3])
+            # Próxima iteração (CRF 18) priorizou a amostra #3 primeiro pela menor margem P5!
+            self.assertEqual(chamadas_por_crf[18][0], 3)
+
+            # Com min_vmaf_p5=0 (desativado) -> sobe até CRF 35 porque harmônico sempre passa!
+            cfg_sem_p5 = EncodeConfig(
+                min_crf=14,
+                max_crf=35,
+                min_vmaf=95.0,
+                min_vmaf_p5=0.0,
+                max_encoded_percent=95.0,
+                min_samples=6,
+                max_samples=6,
+            )
+            res_sem = run_native_crf_search(
+                dummy_vid,
+                cfg_sem_p5,
+                root / "tmp2",
+                orig_info=fake_info,
+                sample_extractor=fake_extractor,
+                sample_evaluator=fake_evaluator,
+            )
+            self.assertTrue(res_sem.sucesso)
+            self.assertEqual(res_sem.crf, 35)
+
     def test_integracao_real_ffmpeg_libsvtav1_e_libvmaf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # Usa nome real com colchetes, espaços e '+' para garantir compatibilidade com AVFilterGraph
@@ -280,6 +379,7 @@ class TestModulo03Unit(unittest.TestCase):
                 min_crf=18,
                 max_crf=30,
                 min_vmaf=88.0,
+                min_vmaf_p5=85.0,
                 max_encoded_percent=500.0,  # vídeo sintético muito curto; foco é validar pipeline real
                 svt_params="tune=0",
             )
@@ -289,6 +389,7 @@ class TestModulo03Unit(unittest.TestCase):
             self.assertGreaterEqual(res.crf, 18)
             self.assertLessEqual(res.crf, 30)
             self.assertGreaterEqual(res.vmaf_pior_amostra_harmonico or 0.0, 88.0)
+            self.assertGreaterEqual(res.vmaf_pior_amostra_p5 or 0.0, 85.0)
             self.assertGreaterEqual(res.vmaf_medio or 0.0, 88.0)
             self.assertIsNotNone(res.vmaf_p5)
             self.assertEqual(res.amostras_avaliadas, 1)
@@ -351,6 +452,7 @@ class TestModulo03Unit(unittest.TestCase):
         all_source = "\n".join("".join(cell.get("source") or []) for cell in nb["cells"])
         self.assertNotIn("ab-av1", all_source)
         self.assertIn('SVT_PARAMS = "tune=0"', all_source)
+        self.assertIn("MIN_VMAF_P5 = 93.0", all_source)
         self.assertIn("SAMPLE_PERCENT = 15.0", all_source)
         self.assertIn("[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo].tar", all_source)
 
@@ -584,6 +686,7 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertGreater(rel["ganho_tar_bytes"], 0)
         self.assertGreater(rel["ganho_tar_percent"], 10.0)
         self.assertEqual(rel["parametros"]["motor_busca_crf"], "nativo_vmaf_harmonico_pior_amostra")
+        self.assertEqual(rel["parametros"]["min_vmaf_p5"], 93.0)
         self.assertEqual(rel["parametros"]["svt_params"], "tune=0")
         self.assertEqual(rel["parametros"]["sample_percent"], 15.0)
         self.assertEqual(rel["parametros"]["min_crf"], 14)

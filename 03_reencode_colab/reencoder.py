@@ -1575,6 +1575,7 @@ def processar_tar_anime(
                     "pix_fmt": config.pix_fmt,
                     "preset": config.preset,
                     "min_vmaf": config.min_vmaf,
+                    "min_vmaf_p5": config.min_vmaf_p5,
                     "min_crf": config.min_crf,
                     "max_crf": config.max_crf,
                     "svt_params": config.svt_params,

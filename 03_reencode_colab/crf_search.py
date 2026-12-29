@@ -21,6 +21,7 @@ DEFAULT_MAX_SAMPLES = 36
 DEFAULT_FULL_VIDEO_MAX_SEC = 60.0
 DEFAULT_MIN_CRF = 14
 DEFAULT_MAX_CRF = 35
+DEFAULT_MIN_VMAF_P5 = 93.0
 DEFAULT_VMAF_MODEL_HD = "vmaf_v0.6.1"
 DEFAULT_VMAF_MODEL_4K = "vmaf_4k_v0.6.1"
 
@@ -29,6 +30,7 @@ class CrfSearchConfig(Protocol):
     preset: int
     pix_fmt: str
     min_vmaf: float
+    min_vmaf_p5: float
     max_encoded_percent: float
     min_crf: int
     max_crf: int
@@ -66,6 +68,7 @@ class SampleEvalResult:
     mean: float
     min_score: float
     frame_scores: list[float]
+    p5: float | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,7 @@ class CrfSearchResult:
     crf: int | None = None
     vmaf: float | None = None  # Piso harmônico (pior amostra), compatível com vmaf_estimado
     vmaf_pior_amostra_harmonico: float | None = None
+    vmaf_pior_amostra_p5: float | None = None
     vmaf_medio: float | None = None
     vmaf_p5: float | None = None
     amostras_avaliadas: int | None = None
@@ -461,6 +465,7 @@ def avaliar_amostra_ffmpeg(
             raise RuntimeError(f"ffmpeg (libvmaf) falhou na amostra #{ref.index + 1} (CRF {crf}): {err}")
 
         harmonic_mean, mean_score, min_score, frame_scores = parse_libvmaf_json(json_path)
+        sample_p5 = calcular_percentil(frame_scores, 5.0)
         return SampleEvalResult(
             index=ref.index,
             ref_bytes=ref.ref_bytes,
@@ -469,10 +474,17 @@ def avaliar_amostra_ffmpeg(
             mean=mean_score,
             min_score=min_score,
             frame_scores=frame_scores,
+            p5=sample_p5,
         )
     finally:
         enc_path.unlink(missing_ok=True)
         json_path.unlink(missing_ok=True)
+
+
+def _obter_p5_amostra(eval_res: SampleEvalResult) -> float:
+    if eval_res.p5 is not None:
+        return eval_res.p5
+    return calcular_percentil(eval_res.frame_scores, 5.0)
 
 
 def run_native_crf_search(
@@ -485,13 +497,14 @@ def run_native_crf_search(
     sample_extractor: Callable[..., list[SampleReference]] = extrair_amostras_referencia,
     sample_evaluator: Callable[..., SampleEvalResult] = avaliar_amostra_ffmpeg,
 ) -> CrfSearchResult:
-    """Executa busca binária de CRF exigindo VMAF harmônico >= min_vmaf em TODAS as amostras."""
+    """Executa busca binária de CRF exigindo piso harmônico e piso P5 em TODAS as amostras."""
     log = logger or logging.getLogger("reencoding_animes.crf_search")
     info = orig_info if orig_info is not None else probe_media(input_path)
     pv = info.primary_video
     height = pv.height if pv is not None else None
     model_version = selecionar_modelo_vmaf(height, config.vmaf_model)
     n_threads = os.cpu_count() or 1
+    min_vmaf_p5 = float(getattr(config, "min_vmaf_p5", 0.0) or 0.0)
 
     min_crf = int(config.min_crf)
     max_crf = int(config.max_crf)
@@ -521,12 +534,14 @@ def run_native_crf_search(
     else:
         cobertura_txt = f"{len(windows)} amostra(s)"
 
+    p5_plan_txt = f" | piso P5 >= {min_vmaf_p5:g}" if min_vmaf_p5 > 0 else ""
     log.info(
-        "    [crf-search] Plano: %s | CRF %d..%d | piso harmônico >= %g (%s)",
+        "    [crf-search] Plano: %s | CRF %d..%d | piso harmônico >= %g%s (%s)",
         cobertura_txt,
         min_crf,
         max_crf,
         config.min_vmaf,
+        p5_plan_txt,
         model_version,
     )
 
@@ -550,23 +565,23 @@ def run_native_crf_search(
                 motivo_falha="Tamanho de referência das amostras é inválido (0 bytes).",
             )
 
-        # Histórico de dureza por amostra (menor VMAF harmônico observado -> testada primeiro depois).
-        sample_hardness: dict[int, float] = {r.index: float("inf") for r in refs}
+        # Histórico da menor margem por amostra (menor margem contra harmônico ou P5 -> testada primeiro).
+        sample_margin: dict[int, float] = {r.index: float("inf") for r in refs}
         refs_by_idx = {r.index: r for r in refs}
 
         lo = min_crf
         hi = max_crf
         best_ok: CrfSearchResult | None = None
-        melhor_falha_tamanho: tuple[int, float, float] | None = None  # (crf, predicted_pct, pior_vmaf)
-        melhor_falha_vmaf: tuple[int, float] | None = None  # (crf, pior_vmaf)
+        melhor_falha_tamanho: tuple[int, float, float, float] | None = None  # (crf, pct, pior_harm, pior_p5)
+        melhor_falha_vmaf: tuple[int, float, float, float] | None = None  # (crf, margem, harm, p5)
         historico_logs: list[str] = []
 
         while lo <= hi:
             mid = (lo + hi) // 2
-            ordem = sorted(refs_by_idx.keys(), key=lambda idx: (sample_hardness[idx], idx))
+            ordem = sorted(refs_by_idx.keys(), key=lambda idx: (sample_margin[idx], idx))
 
             resultados_mid: list[SampleEvalResult] = []
-            falhou_vmaf: SampleEvalResult | None = None
+            falhou_qualidade: tuple[SampleEvalResult, float, float] | None = None
 
             for pos, sample_idx in enumerate(ordem, start=1):
                 ref_sample = refs_by_idx[sample_idx]
@@ -578,30 +593,47 @@ def run_native_crf_search(
                     model_version=model_version,
                     n_threads=n_threads,
                 )
-                sample_hardness[sample_idx] = min(sample_hardness[sample_idx], eval_res.harmonic_mean)
+                sample_p5 = _obter_p5_amostra(eval_res)
+                margem_harm = eval_res.harmonic_mean - config.min_vmaf
+                margem = min(margem_harm, sample_p5 - min_vmaf_p5) if min_vmaf_p5 > 0 else margem_harm
+                sample_margin[sample_idx] = min(sample_margin[sample_idx], margem)
                 resultados_mid.append(eval_res)
 
-                if eval_res.harmonic_mean < config.min_vmaf:
-                    falhou_vmaf = eval_res
+                falhou_harm = eval_res.harmonic_mean < config.min_vmaf
+                falhou_p5 = min_vmaf_p5 > 0 and sample_p5 < min_vmaf_p5
+                if falhou_harm or falhou_p5:
+                    falhou_qualidade = (eval_res, sample_p5, margem)
+                    detalhes_falha: list[str] = []
+                    if falhou_harm:
+                        detalhes_falha.append(f"VMAF harmônico {eval_res.harmonic_mean:.2f} < {config.min_vmaf:g}")
+                    else:
+                        detalhes_falha.append(f"VMAF harmônico {eval_res.harmonic_mean:.2f}")
+                    if falhou_p5:
+                        detalhes_falha.append(f"P5 {sample_p5:.2f} < {min_vmaf_p5:g}")
+                    elif min_vmaf_p5 > 0:
+                        detalhes_falha.append(f"P5 {sample_p5:.2f}")
+                    detalhes_falha.append(f"média {eval_res.mean:.2f}")
                     msg = (
                         f"CRF {mid}: amostra #{sample_idx + 1} falhou "
-                        f"(VMAF harmônico {eval_res.harmonic_mean:.2f} | média {eval_res.mean:.2f} < {config.min_vmaf:g}) "
+                        f"({' | '.join(detalhes_falha)}) "
                         f"— abortando restante ({pos}/{len(refs)})"
                     )
                     log.info("    [crf-search] %s", msg)
                     historico_logs.append(msg)
                     break
 
-            if falhou_vmaf is not None:
-                if melhor_falha_vmaf is None or falhou_vmaf.harmonic_mean > melhor_falha_vmaf[1]:
-                    melhor_falha_vmaf = (mid, falhou_vmaf.harmonic_mean)
+            if falhou_qualidade is not None:
+                res_f, p5_f, margem_f = falhou_qualidade
+                if melhor_falha_vmaf is None or margem_f > melhor_falha_vmaf[1]:
+                    melhor_falha_vmaf = (mid, margem_f, res_f.harmonic_mean, p5_f)
                 hi = mid - 1
                 continue
 
-            # Todas as amostras atingiram o piso harmônico >= min_vmaf!
+            # Todas as amostras atingiram os pisos de qualidade!
             total_enc_bytes = sum(r.enc_bytes for r in resultados_mid)
             predicted_pct = round((total_enc_bytes / total_ref_bytes) * 100.0, 2)
             pior_harmonico = round(min(r.harmonic_mean for r in resultados_mid), 2)
+            pior_p5 = round(min(_obter_p5_amostra(r) for r in resultados_mid), 2)
             todos_frames = [score for r in resultados_mid for score in r.frame_scores]
             vmaf_medio = round(sum(todos_frames) / len(todos_frames), 2)
             vmaf_p5 = round(calcular_percentil(todos_frames, 5.0), 2)
@@ -609,7 +641,8 @@ def run_native_crf_search(
             if predicted_pct <= config.max_encoded_percent:
                 msg = (
                     f"CRF {mid}: APROVADO | piso harmônico {pior_harmonico:.2f} | "
-                    f"média {vmaf_medio:.2f} | P5 {vmaf_p5:.2f} | tamanho estimado {predicted_pct:.1f}%"
+                    f"pior P5 {pior_p5:.2f} | média {vmaf_medio:.2f} | "
+                    f"P5 global {vmaf_p5:.2f} | tamanho estimado {predicted_pct:.1f}%"
                 )
                 log.info("    [crf-search] %s", msg)
                 historico_logs.append(msg)
@@ -618,23 +651,24 @@ def run_native_crf_search(
                     crf=mid,
                     vmaf=pior_harmonico,
                     vmaf_pior_amostra_harmonico=pior_harmonico,
+                    vmaf_pior_amostra_p5=pior_p5,
                     vmaf_medio=vmaf_medio,
                     vmaf_p5=vmaf_p5,
                     amostras_avaliadas=len(refs),
                     predicted_percent=predicted_pct,
                     raw_output="\n".join(historico_logs),
                 )
-                # Tenta CRF mais alto (arquivo menor) mantendo piso >= min_vmaf.
+                # Tenta CRF mais alto (arquivo menor) mantendo os pisos de qualidade.
                 lo = mid + 1
             else:
                 msg = (
-                    f"CRF {mid}: piso harmônico OK ({pior_harmonico:.2f}), mas tamanho estimado "
-                    f"{predicted_pct:.1f}% > {config.max_encoded_percent:g}% — tentando comprimir mais"
+                    f"CRF {mid}: pisos OK (harmônico {pior_harmonico:.2f} | pior P5 {pior_p5:.2f}), "
+                    f"mas tamanho estimado {predicted_pct:.1f}% > {config.max_encoded_percent:g}% — tentando comprimir mais"
                 )
                 log.info("    [crf-search] %s", msg)
                 historico_logs.append(msg)
                 if melhor_falha_tamanho is None or predicted_pct < melhor_falha_tamanho[1]:
-                    melhor_falha_tamanho = (mid, predicted_pct, pior_harmonico)
+                    melhor_falha_tamanho = (mid, predicted_pct, pior_harmonico, pior_p5)
                 # CRF menor geraria arquivo ainda maior; só pode compensar em CRF maior.
                 lo = mid + 1
 
@@ -644,6 +678,7 @@ def run_native_crf_search(
                 crf=best_ok.crf,
                 vmaf=best_ok.vmaf,
                 vmaf_pior_amostra_harmonico=best_ok.vmaf_pior_amostra_harmonico,
+                vmaf_pior_amostra_p5=best_ok.vmaf_pior_amostra_p5,
                 vmaf_medio=best_ok.vmaf_medio,
                 vmaf_p5=best_ok.vmaf_p5,
                 amostras_avaliadas=best_ok.amostras_avaliadas,
@@ -651,17 +686,19 @@ def run_native_crf_search(
                 raw_output="\n".join(historico_logs),
             )
 
+        p5_meta_txt = f" e P5 >= {min_vmaf_p5:g}" if min_vmaf_p5 > 0 else ""
         if melhor_falha_tamanho is not None:
-            crf_t, pct_t, vmaf_t = melhor_falha_tamanho
+            crf_t, pct_t, vmaf_t, p5_t = melhor_falha_tamanho
             motivo = (
-                f"Piso VMAF harmônico >= {config.min_vmaf:g} excedeu o limite de tamanho "
+                f"Piso VMAF harmônico >= {config.min_vmaf:g}{p5_meta_txt} excedeu o limite de tamanho "
                 f"({config.max_encoded_percent:g}%): melhor caso CRF {crf_t} "
-                f"(piso {vmaf_t:.2f}, estimado {pct_t:.1f}%)."
+                f"(piso {vmaf_t:.2f}, pior P5 {p5_t:.2f}, estimado {pct_t:.1f}%)."
             )
             return CrfSearchResult(
                 sucesso=False,
                 vmaf=vmaf_t,
                 vmaf_pior_amostra_harmonico=vmaf_t,
+                vmaf_pior_amostra_p5=p5_t,
                 amostras_avaliadas=len(refs),
                 predicted_percent=pct_t,
                 motivo_falha=motivo,
@@ -669,15 +706,16 @@ def run_native_crf_search(
             )
 
         if melhor_falha_vmaf is not None:
-            crf_v, vmaf_v = melhor_falha_vmaf
+            crf_v, _margem_v, vmaf_v, p5_v = melhor_falha_vmaf
             motivo = (
-                f"Nenhum CRF em [{min_crf}..{max_crf}] atingiu piso VMAF harmônico >= {config.min_vmaf:g} "
-                f"(melhor piso observado: {vmaf_v:.2f} no CRF {crf_v})."
+                f"Nenhum CRF em [{min_crf}..{max_crf}] atingiu piso VMAF harmônico >= {config.min_vmaf:g}{p5_meta_txt} "
+                f"(melhor tentativa CRF {crf_v}: harmônico {vmaf_v:.2f}, P5 {p5_v:.2f})."
             )
             return CrfSearchResult(
                 sucesso=False,
                 vmaf=vmaf_v,
                 vmaf_pior_amostra_harmonico=vmaf_v,
+                vmaf_pior_amostra_p5=p5_v,
                 amostras_avaliadas=len(refs),
                 motivo_falha=motivo,
                 raw_output="\n".join(historico_logs),

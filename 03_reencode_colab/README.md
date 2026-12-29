@@ -9,8 +9,8 @@ Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, ex
 3. **Decisão por episódio (`crf_search.py` + `encoder.py`)**:
    - **Vídeo**:
      - Se já for AV1, pula o reencode de vídeo e registra aviso.
-     - Caso contrário, roda a busca binária nativa (`libsvtav1` 10-bit `yuv420p10le`, `preset 4`, `--svt-params tune=0`, faixa CRF `14..35`, `--min-vmaf 95`, `--max-encoded-percent 95`, amostragem proporcional de **15%** em trechos de **12s**, mín. 4 / máx. 36 amostras, com *short-circuit* e ordenação adaptativa das amostras mais difíceis).
-     - Exige que **todas as amostras** atinjam **VMAF harmônico >= 95** (modelo `vmaf_v0.6.1`, ou `vmaf_4k_v0.6.1` automático acima de 1440p) dentro do limite de 95% do tamanho do stream de vídeo original; caso contrário, registra o **motivo exato** nos avisos, copia o stream de vídeo original (`-c:v copy`) e converte apenas o áudio.
+     - Caso contrário, roda a busca binária nativa (`libsvtav1` 10-bit `yuv420p10le`, `preset 4`, `--svt-params tune=0`, faixa CRF `14..35`, `--min-vmaf 95`, `--min-vmaf-p5 93`, `--max-encoded-percent 95`, amostragem proporcional de **15%** em trechos de **12s**, mín. 4 / máx. 36 amostras, com *short-circuit* e ordenação adaptativa das amostras mais difíceis).
+     - Exige que **todas as amostras** atinjam **VMAF harmônico >= 95** e **P5 >= 93** (modelo `vmaf_v0.6.1`, ou `vmaf_4k_v0.6.1` automático acima de 1440p) dentro do limite de 95% do tamanho do stream de vídeo original; caso contrário, registra o **motivo exato** nos avisos, copia o stream de vídeo original (`-c:v copy`) e converte apenas o áudio.
    - **Áudio e Container (MKV)**:
      - Preserva **todas** as faixas de áudio, legendas (`.ass`/`.srt`/PGS), fontes embutidas (`attachments`), capítulos e arquivos auxiliares (`.nfo`, capas, legendas externas).
      - Converte cada faixa para **Opus 160k** (mono/stereo <= 2 canais) ou **Opus 256k** (5.1+ / > 2 canais); faixas que já estiverem em Opus <= alvo são copiadas sem perda.
@@ -52,6 +52,7 @@ python3 03_reencode_colab/main.py \
   --env /content/drive/MyDrive/Animes/.env \
   --preset 4 \
   --min-vmaf 95 \
+  --min-vmaf-p5 93 \
   --min-crf 14 \
   --max-crf 35 \
   --svt-params tune=0 \
