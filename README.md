@@ -124,7 +124,7 @@ python3 04_limpeza_local/main.py --executar
 2. Abra [`03_reencode_colab/colab_reencode.ipynb`](03_reencode_colab/colab_reencode.ipynb) no Google Colab e execute as células em ordem (ou execute `python3 03_reencode_colab/main.py` diretamente em um Linux local).
 3. Para cada `.tar.gpg` em `Animes/original/`:
    - Exibe resumo de hardware (CPU, RAM, GPU e espaço livre), raio-X do anime e estimativa dinâmica de tempo.
-   - Executa busca binária nativa de CRF (`libsvtav1` 10-bit `yuv420p10le`, `preset=4`, `tune=0`, CRF `14..35`, piso VMAF harmônico `>= 95` e piso `P5 >= 93` em todas as amostras de `15%` × `12s`, limite `95%`) e `ffmpeg` com progresso em tempo real, convertendo áudio para **Opus** (`160k` stereo / `256k` 5.1+) e preservando legendas, fontes embutidas, capítulos e arquivos auxiliares.
+   - Executa busca binária nativa de CRF (`libsvtav1` 10-bit `yuv420p10le`, `preset=4`, `tune=0`, CRF `14..35`, piso VMAF harmônico `>= 95` e piso `P5 >= 92` em todas as amostras de `15%` × `12s`, limite `95%`) e `ffmpeg` com progresso em tempo real, convertendo áudio para **Opus** (`160k` stereo / `256k` 5.1+) e preservando legendas, fontes embutidas, capítulos e arquivos auxiliares.
    - Salva **checkpoint criptografado por episódio** em `Animes/.checkpoint_reencode/` para retomar automaticamente caso a sessão do Colab caia.
    - Grava o `.tar.gpg` + `.meta.json` final em `Animes/reencodados/` apenas se houver ganho real (`>= 1%` por padrão); caso contrário, registra `<Anime>.nao_compensou.json` com o motivo exato.
    - Atualiza os relatórios consolidados `Animes/reencodados/relatorio_reencode.md` e `relatorio_reencode.json`.

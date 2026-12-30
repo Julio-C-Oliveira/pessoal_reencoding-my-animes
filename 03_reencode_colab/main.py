@@ -89,8 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--min-vmaf-p5",
         type=float,
-        default=93.0,
-        help="Piso mínimo de P5 (5%% piores frames) exigido em TODAS as amostras (padrão: 93.0; 0 desativa).",
+        default=92.0,
+        help="Piso mínimo de P5 (5%% piores frames) exigido em TODAS as amostras (padrão: 92.0; 0 desativa).",
     )
     parser.add_argument(
         "--max-encoded-percent",

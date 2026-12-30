@@ -452,7 +452,7 @@ class TestModulo03Unit(unittest.TestCase):
         all_source = "\n".join("".join(cell.get("source") or []) for cell in nb["cells"])
         self.assertNotIn("ab-av1", all_source)
         self.assertIn('SVT_PARAMS = "tune=0"', all_source)
-        self.assertIn("MIN_VMAF_P5 = 93.0", all_source)
+        self.assertIn("MIN_VMAF_P5 = 92.0", all_source)
         self.assertIn("SAMPLE_PERCENT = 15.0", all_source)
         self.assertIn("[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo].tar", all_source)
 
@@ -686,7 +686,7 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertGreater(rel["ganho_tar_bytes"], 0)
         self.assertGreater(rel["ganho_tar_percent"], 10.0)
         self.assertEqual(rel["parametros"]["motor_busca_crf"], "nativo_vmaf_harmonico_pior_amostra")
-        self.assertEqual(rel["parametros"]["min_vmaf_p5"], 93.0)
+        self.assertEqual(rel["parametros"]["min_vmaf_p5"], 92.0)
         self.assertEqual(rel["parametros"]["svt_params"], "tune=0")
         self.assertEqual(rel["parametros"]["sample_percent"], 15.0)
         self.assertEqual(rel["parametros"]["min_crf"], 14)
