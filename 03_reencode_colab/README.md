@@ -40,6 +40,7 @@ Processa um a um os arquivos `.tar.gpg` de `Animes/original` no Google Drive, ex
    - Célula 5: teste dedicado com `[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo].tar`.
    - Célula 6: executa o reencode completo.
    - Célula 7: exibe o relatório consolidado `relatorio_reencode.md`.
+   - Célula 8: audita os parâmetros usados nos arquivos já processados (`.meta.json`, `.nao_compensou.json` e checkpoints `.ep.json`) contra a configuração atual, sugere reanálises e permite reprocessar os divergentes opcionalmente (`REPROCESSAR_DIVERGENTES = True`).
 
 ## Uso via CLI (Colab ou qualquer Linux local)
 
@@ -68,4 +69,14 @@ python3 03_reencode_colab/main.py \
 Para testar em apenas um anime específico:
 ```bash
 python3 03_reencode_colab/main.py --apenas "NomeDoAnime"
+```
+
+Para auditar quais arquivos foram analisados sob outros parâmetros (sem alterar nada e sem exigir senha):
+```bash
+python3 03_reencode_colab/main.py --auditar-parametros
+```
+
+Para auditar e já reprocessar automaticamente (com `--force`) apenas os divergentes — por exemplo, somente aqueles em que a configuração atual ficou mais flexível (`--auditar-direcao mais_flexivel`):
+```bash
+python3 03_reencode_colab/main.py --reprocessar-divergentes --auditar-direcao mais_flexivel
 ```

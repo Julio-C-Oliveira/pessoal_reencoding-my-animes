@@ -677,6 +677,7 @@ def processar_episodio(
         crf_escolhido=search_result.crf if (encode_video_av1 and search_result) else None,
         vmaf_estimado=piso_vmaf_report,
         vmaf_pior_amostra_harmonico=search_result.vmaf_pior_amostra_harmonico if search_result else None,
+        vmaf_pior_amostra_p5=search_result.vmaf_pior_amostra_p5 if search_result else None,
         vmaf_medio=search_result.vmaf_medio if search_result else None,
         vmaf_p5=search_result.vmaf_p5 if search_result else None,
         amostras_avaliadas=search_result.amostras_avaliadas if search_result else None,

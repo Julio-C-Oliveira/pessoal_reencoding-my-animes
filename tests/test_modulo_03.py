@@ -35,6 +35,12 @@ from encoder import (  # noqa: E402
     planejar_faixas_audio,
 )
 from media_probe import AudioStreamInfo, probe_media  # noqa: E402
+from param_audit import (  # noqa: E402
+    auditar_parametros_reencode,
+    comparar_parametros,
+    formatar_relatorio_auditoria,
+    serializar_parametros_config,
+)
 from reencoder import (  # noqa: E402
     _planejar_caminhos_saida,
     coletar_info_sistema,
@@ -448,13 +454,17 @@ class TestModulo03Unit(unittest.TestCase):
         nb_path = MOD_03_DIR / "colab_reencode.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
-        self.assertGreaterEqual(len(nb["cells"]), 7)
+        self.assertGreaterEqual(len(nb["cells"]), 8)
         all_source = "\n".join("".join(cell.get("source") or []) for cell in nb["cells"])
         self.assertNotIn("ab-av1", all_source)
         self.assertIn('SVT_PARAMS = "tune=0"', all_source)
         self.assertIn("MIN_VMAF_P5 = 92.0", all_source)
         self.assertIn("SAMPLE_PERCENT = 15.0", all_source)
         self.assertIn("[Aenianos] Amagi Brilliant Park + Especiais [BD][1080p][Completo].tar", all_source)
+        self.assertIn("REPROCESSAR_DIVERGENTES = False", all_source)
+        self.assertIn("--auditar-parametros", all_source)
+        self.assertIn("--reprocessar-divergentes", all_source)
+        self.assertIn("--auditar-direcao", all_source)
 
     def test_estimativa_tempo_e_info_sistema(self) -> None:
         info = coletar_info_sistema(Path("/tmp"), Path("/tmp"))
@@ -534,6 +544,146 @@ class TestModulo03Unit(unittest.TestCase):
                 self.assertFalse(destino.exists())
                 self.assertFalse(ck_bin.exists())
                 self.assertFalse(ck_meta.exists())
+
+    def test_auditoria_parametros_reencodados_nao_compensou_e_checkpoints(self) -> None:
+        cfg_atual = EncodeConfig(min_vmaf=95.0, min_vmaf_p5=92.0)
+        params_atuais = serializar_parametros_config(cfg_atual)
+
+        # Normalização numérica: int 95 == float 95.0
+        params_int = dict(params_atuais)
+        params_int["min_vmaf"] = 95
+        params_int["min_vmaf_p5"] = 92
+        self.assertEqual(comparar_parametros(params_int, params_atuais), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dir_orig = root / "original"
+            dir_out = root / "reencodados"
+            dir_ck = root / ".checkpoint"
+            dir_orig.mkdir()
+            dir_out.mkdir()
+            dir_ck.mkdir()
+
+            for nome in ("Compativel", "ComP5Antigo93", "LegadoSemP5", "LegadoAbAv1", "NaoComp93", "NaoCompLegado", "EmAndamento"):
+                (dir_orig / f"{nome}.tar.gpg").write_bytes(b"fake-tar")
+
+            # 1) Compatível
+            (dir_out / "Compativel.meta.json").write_text(
+                json.dumps({"relatorio_reencode": {"parametros": params_atuais, "ganho_tar_percent": 25.0}}),
+                encoding="utf-8",
+            )
+
+            # 2) Reencodado com P5=93 (atual=92 -> mais_flexivel) e 2/12 eps sem AV1
+            p_93 = dict(params_atuais, min_vmaf_p5=93.0)
+            (dir_out / "ComP5Antigo93.meta.json").write_text(
+                json.dumps(
+                    {
+                        "relatorio_reencode": {
+                            "parametros": p_93,
+                            "ganho_tar_percent": 18.5,
+                            "resumo_episodios": {"total": 12, "video_copiado_ou_mantido": 2},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3) Reencodado nativo antigo sem chave min_vmaf_p5 (atual=92 -> mais_rigoroso)
+            p_sem_p5 = dict(params_atuais)
+            p_sem_p5.pop("min_vmaf_p5")
+            (dir_out / "LegadoSemP5.meta.json").write_text(
+                json.dumps({"relatorio_reencode": {"parametros": p_sem_p5, "ganho_tar_percent": 31.0}}),
+                encoding="utf-8",
+            )
+
+            # 4) Legado ab-av1 (sem motor_busca_crf)
+            (dir_out / "LegadoAbAv1.meta.json").write_text(
+                json.dumps(
+                    {
+                        "relatorio_reencode": {
+                            "parametros": {
+                                "encoder_video": "libsvtav1",
+                                "pix_fmt": "yuv420p10le",
+                                "preset": 4,
+                                "min_vmaf": 95.0,
+                                "max_encoded_percent": 95.0,
+                                "audio_bitrate_stereo_kbps": 160,
+                                "audio_bitrate_surround_kbps": 256,
+                                "min_tar_saving_percent": 1.0,
+                            },
+                            "ganho_tar_percent": 40.0,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 5) nao_compensou com P5=93 (atual=92 -> mais_flexivel)
+            (dir_out / "NaoComp93.nao_compensou.json").write_text(
+                json.dumps({"parametros": p_93, "motivo_nao_compensou": "P5 93 não passou"}),
+                encoding="utf-8",
+            )
+
+            # 6) nao_compensou legado sem bloco parametros
+            (dir_out / "NaoCompLegado.nao_compensou.json").write_text(
+                json.dumps({"motivo_nao_compensou": "versao anterior"}),
+                encoding="utf-8",
+            )
+
+            # 7) Reencodado divergente cujo original não está mais em dir_entrada
+            (dir_out / "SemOriginal.meta.json").write_text(
+                json.dumps({"relatorio_reencode": {"parametros": p_93, "ganho_tar_percent": 12.0}}),
+                encoding="utf-8",
+            )
+
+            # 8) Checkpoint em andamento com 1 ep compatível, 1 ep P5=93 e 1 ep legado sem parametros
+            ck_anime = dir_ck / "EmAndamento"
+            ck_anime.mkdir()
+            (ck_anime / "ep1.ep.json").write_text(json.dumps({"parametros": params_atuais, "report": {}}), encoding="utf-8")
+            (ck_anime / "ep2.ep.json").write_text(json.dumps({"parametros": p_93, "report": {}}), encoding="utf-8")
+            (ck_anime / "ep3.ep.json").write_text(json.dumps({"report": {}}), encoding="utf-8")
+
+            summary = auditar_parametros_reencode(
+                dir_entrada=dir_orig,
+                dir_saida=dir_out,
+                dir_checkpoint=dir_ck,
+                config=cfg_atual,
+            )
+
+            self.assertEqual([i.nome_base for i in summary.compativeis], ["Compativel"])
+            by_name = {i.nome_base: i for i in summary.itens}
+
+            self.assertEqual(by_name["ComP5Antigo93"].direcao, "mais_flexivel")
+            self.assertIn("min_vmaf_p5: 93 -> 92", by_name["ComP5Antigo93"].resumo_diferencas)
+            self.assertIn("2/12 episódio(s)", by_name["ComP5Antigo93"].sugestao)
+
+            self.assertEqual(by_name["LegadoSemP5"].direcao, "mais_rigoroso")
+            self.assertIn("min_vmaf_p5: ausente (0) -> 92", by_name["LegadoSemP5"].resumo_diferencas)
+
+            self.assertEqual(by_name["LegadoAbAv1"].direcao, "mais_rigoroso")
+            self.assertIn("ab-av1 (legado)", by_name["LegadoAbAv1"].resumo_diferencas)
+
+            self.assertEqual(by_name["NaoComp93"].direcao, "mais_flexivel")
+            self.assertEqual(by_name["NaoCompLegado"].direcao, "legado_sem_parametros")
+            self.assertTrue(by_name["NaoCompLegado"].sem_parametros_registrados)
+
+            self.assertFalse(by_name["SemOriginal"].original_disponivel)
+            self.assertNotIn("SemOriginal", summary.nomes_reprocessaveis())
+
+            ck_entry = by_name["EmAndamento"]
+            self.assertEqual(ck_entry.origem_registro, "checkpoint")
+            self.assertEqual(ck_entry.checkpoint_total_episodios, 3)
+            self.assertEqual(ck_entry.checkpoint_divergentes_episodios, 2)
+            self.assertEqual(ck_entry.checkpoint_sem_parametros_episodios, 1)
+            self.assertEqual(ck_entry.direcao, "mais_flexivel")
+
+            flex_nomes = summary.nomes_reprocessaveis("mais_flexivel")
+            self.assertEqual(flex_nomes, ["ComP5Antigo93", "EmAndamento", "NaoComp93"])
+
+            rel_txt = formatar_relatorio_auditoria(summary, direcao_filtro="mais_flexivel")
+            self.assertIn("ComP5Antigo93", rel_txt)
+            self.assertIn("NaoComp93", rel_txt)
+            self.assertNotIn("LegadoAbAv1", rel_txt)
 
 
 class TestModulo03EndToEnd(unittest.TestCase):
@@ -746,6 +896,8 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertTrue(nc_file.is_file())
         nc_data = json.loads(nc_file.read_text(encoding="utf-8"))
         self.assertIn("Nenhum episódio obteve redução", nc_data["motivo_nao_compensou"])
+        self.assertEqual(nc_data["parametros"]["min_vmaf"], 95.0)
+        self.assertEqual(nc_data["parametros"]["min_vmaf_p5"], 92.0)
         self.assertTrue(
             any("112%" in av for av in nc_data["avisos_nao_compensou"]),
             msg=str(nc_data["avisos_nao_compensou"]),
@@ -904,6 +1056,90 @@ class TestModulo03EndToEnd(unittest.TestCase):
         self.assertIn("Filmes/Extra", rel_md)
         self.assertIn("Temporada 1", rel_md)
         self.assertIn("Temporada 2", rel_md)
+
+    def test_cli_auditar_e_reprocessar_divergentes_seletivamente(self) -> None:
+        self._criar_tar_anime("AnimeAtual", [("ep01.mkv", "pcm_s16le", None)])
+        self._criar_tar_anime("AnimeP5Antigo", [("ep01.mkv", "pcm_s16le", None)])
+
+        chamadas: list[tuple[str, float]] = []
+
+        def crf_fake(video_path: Path, cfg: EncodeConfig, _tmp: Path) -> CrfSearchResult:
+            chamadas.append((video_path.parent.name, cfg.min_vmaf_p5))
+            return CrfSearchResult(
+                sucesso=False,
+                motivo_falha="busca nativa: fallback áudio Opus no teste de auditoria",
+            )
+
+        base_common = [
+            "--dir-entrada",
+            str(self.dir_original),
+            "--dir-saida",
+            str(self.dir_reencodados),
+            "--dir-checkpoint",
+            str(self.dir_checkpoint),
+            "--dir-trabalho",
+            str(self.dir_trabalho),
+            "--env",
+            str(self.env_file),
+        ]
+
+        # 1) Processa AnimeAtual com P5=92 e AnimeP5Antigo com P5=93
+        self.assertEqual(
+            MODULO_03.run_cli([*base_common, "--min-vmaf-p5", "92", "--apenas", "AnimeAtual"], crf_search_runner=crf_fake),
+            0,
+        )
+        self.assertEqual(
+            MODULO_03.run_cli([*base_common, "--min-vmaf-p5", "93", "--apenas", "AnimeP5Antigo"], crf_search_runner=crf_fake),
+            0,
+        )
+        chamadas.clear()
+
+        # 2) --auditar-parametros não precisa de senha e não reprocessa ninguém
+        rc_audit = MODULO_03.run_cli(
+            [
+                "--dir-entrada",
+                str(self.dir_original),
+                "--dir-saida",
+                str(self.dir_reencodados),
+                "--dir-checkpoint",
+                str(self.dir_checkpoint),
+                "--dir-trabalho",
+                str(self.dir_trabalho),
+                "--env",
+                str(self.root / "inexistente.env"),
+                "--min-vmaf-p5",
+                "92",
+                "--auditar-parametros",
+            ],
+            crf_search_runner=crf_fake,
+        )
+        self.assertEqual(rc_audit, 0)
+        self.assertEqual(chamadas, [])
+
+        # 3) --reprocessar-divergentes --auditar-direcao mais_flexivel refaz APENAS AnimeP5Antigo com P5=92
+        rc_reproc = MODULO_03.run_cli(
+            [
+                *base_common,
+                "--min-vmaf-p5",
+                "92",
+                "--reprocessar-divergentes",
+                "--auditar-direcao",
+                "mais_flexivel",
+            ],
+            crf_search_runner=crf_fake,
+        )
+        self.assertEqual(rc_reproc, 0)
+        self.assertEqual(chamadas, [("AnimeP5Antigo", 92.0)])
+
+        # 4) Após reprocessar, auditoria com P5=92 não encontra mais nenhum divergente!
+        summary_pos = auditar_parametros_reencode(
+            dir_entrada=self.dir_original,
+            dir_saida=self.dir_reencodados,
+            dir_checkpoint=self.dir_checkpoint,
+            config=EncodeConfig(min_vmaf=95.0, min_vmaf_p5=92.0),
+        )
+        self.assertEqual(summary_pos.divergentes, [])
+        self.assertEqual(len(summary_pos.compativeis), 2)
 
 
 if __name__ == "__main__":

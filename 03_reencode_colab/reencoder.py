@@ -27,6 +27,14 @@ from encoder import (
     processar_episodio,
 )
 from media_probe import MediaInfo, is_video_file, probe_media
+from param_audit import (
+    AuditEntry,
+    ParamAuditSummary,
+    ParamDiff,
+    auditar_parametros_reencode,
+    formatar_relatorio_auditoria,
+    serializar_parametros_config,
+)
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
 STAGING_DIR_NAME = ".em_andamento"
@@ -1150,6 +1158,7 @@ def processar_tar_anime(
                 "nome_pasta": pasta_raiz.name,
                 "arquivo_original": tar_gpg_path.name,
                 "tar_original_bytes": tar_orig_bytes,
+                "parametros": serializar_parametros_config(config),
                 "motivo_nao_compensou": motivo,
                 "resumo_episodios": {"total": 0, "video_av1": 0, "video_copiado_ou_mantido": 0},
                 "resumo_subpastas": [],
@@ -1349,6 +1358,7 @@ def processar_tar_anime(
                     "arquivo_relativo_origem": rel_origem_str,
                     "checkpoint_sha256": ck_sha,
                     "checkpoint_size_bytes": ck_size,
+                    "parametros": serializar_parametros_config(config),
                     "report": ep_report_dict,
                 },
             )
@@ -1458,6 +1468,7 @@ def processar_tar_anime(
                 "conteudo_simulado_final_bytes": total_conteudo_final,
                 "ganho_conteudo_bytes": ganho_conteudo_bytes,
                 "ganho_conteudo_percent": ganho_conteudo_pct,
+                "parametros": serializar_parametros_config(config),
                 "motivo_nao_compensou": motivo_tar_nc,
                 "resumo_episodios": resumo_episodios,
                 "resumo_subpastas": resumo_subpastas,
@@ -1512,6 +1523,7 @@ def processar_tar_anime(
         # Verificação final real de tamanho do .tar.gpg resultante!
         if ganho_tar_bytes <= 0 or ganho_tar_pct < config.min_tar_saving_percent:
             destino_gpg.unlink(missing_ok=True)
+            destino_meta.unlink(missing_ok=True)
             motivo_final = (
                 f"Tamanho final do .tar.gpg ({format_bytes(tar_final_bytes)}) não trouxe ganho "
                 f"suficiente sobre o .tar.gpg original ({format_bytes(tar_orig_bytes)}): "
@@ -1526,6 +1538,7 @@ def processar_tar_anime(
                 "tar_simulado_final_bytes": tar_final_bytes,
                 "ganho_tar_bytes": ganho_tar_bytes,
                 "ganho_tar_percent": ganho_tar_pct,
+                "parametros": serializar_parametros_config(config),
                 "motivo_nao_compensou": motivo_final,
                 "resumo_episodios": resumo_episodios,
                 "resumo_subpastas": resumo_subpastas,
@@ -1569,26 +1582,7 @@ def processar_tar_anime(
                 "conteudo_final_bytes": total_conteudo_final,
                 "ganho_conteudo_bytes": ganho_conteudo_bytes,
                 "ganho_conteudo_percent": ganho_conteudo_pct,
-                "parametros": {
-                    "motor_busca_crf": "nativo_vmaf_harmonico_pior_amostra",
-                    "encoder_video": "libsvtav1",
-                    "pix_fmt": config.pix_fmt,
-                    "preset": config.preset,
-                    "min_vmaf": config.min_vmaf,
-                    "min_vmaf_p5": config.min_vmaf_p5,
-                    "min_crf": config.min_crf,
-                    "max_crf": config.max_crf,
-                    "svt_params": config.svt_params,
-                    "sample_percent": config.sample_percent,
-                    "sample_duration_sec": config.sample_duration_sec,
-                    "min_samples": config.min_samples,
-                    "max_samples": config.max_samples,
-                    "vmaf_model": config.vmaf_model or "auto (vmaf_v0.6.1 / vmaf_4k_v0.6.1)",
-                    "max_encoded_percent": config.max_encoded_percent,
-                    "audio_bitrate_stereo_kbps": config.audio_bitrate_stereo_kbps,
-                    "audio_bitrate_surround_kbps": config.audio_bitrate_surround_kbps,
-                    "min_tar_saving_percent": config.min_tar_saving_percent,
-                },
+                "parametros": serializar_parametros_config(config),
                 "resumo_episodios": resumo_episodios,
                 "resumo_subpastas": resumo_subpastas,
                 "avisos_nao_compensou": avisos_consolidados,

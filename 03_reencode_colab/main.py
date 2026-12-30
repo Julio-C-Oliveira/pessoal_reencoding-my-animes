@@ -15,6 +15,11 @@ for path_entry in (str(REPO_ROOT), str(MODULE_DIR)):
         sys.path.insert(0, path_entry)
 
 from encoder import EncodeConfig  # noqa: E402
+from param_audit import (  # noqa: E402
+    DIRECOES_VALIDAS,
+    auditar_parametros_reencode,
+    formatar_relatorio_auditoria,
+)
 from reencoder import (  # noqa: E402
     ReencodeBatchSummary,
     coletar_info_sistema,
@@ -174,6 +179,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reprocessa animes que já estejam em reencodados ou marcados como nao_compensou.",
     )
     parser.add_argument(
+        "--auditar-parametros",
+        action="store_true",
+        help=(
+            "Compara os parâmetros atuais com os registros em reencodados (.meta.json, .nao_compensou.json) "
+            "e checkpoints (.ep.json), listando divergências e sugestões sem modificar arquivos."
+        ),
+    )
+    parser.add_argument(
+        "--reprocessar-divergentes",
+        action="store_true",
+        help=(
+            "Executa a auditoria de parâmetros e reprocessa automaticamente (com --force, a partir do .tar.gpg "
+            "original) apenas os animes divergentes compatíveis com --auditar-direcao."
+        ),
+    )
+    parser.add_argument(
+        "--auditar-direcao",
+        choices=list(DIRECOES_VALIDAS),
+        default="todos",
+        help=(
+            "Filtra a classificação de divergência usada em --auditar-parametros / --reprocessar-divergentes "
+            "(padrão: todos)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Simula a fila sem descriptografar, reencodar ou gravar arquivos.",
@@ -254,16 +284,6 @@ def run_cli(
         logger.error("Valor inválido para --min-vmaf-p5 (%g). Use um número entre 0 e 100.", args.min_vmaf_p5)
         return 1
 
-    passphrase: str | None = None
-    try:
-        passphrase = get_passphrase(env_var=args.env_var, env_file=args.env)
-    except EnvError as exc:
-        if args.dry_run:
-            logger.warning("Aviso (dry-run): %s", exc)
-        else:
-            logger.error("Erro de credencial: %s", exc)
-            return 1
-
     svt_params_norm = args.svt_params.strip() if isinstance(args.svt_params, str) else None
     if not svt_params_norm:
         svt_params_norm = None
@@ -289,6 +309,61 @@ def run_cli(
         audio_bitrate_surround_kbps=args.audio_bitrate_surround,
         min_tar_saving_percent=args.min_ganho_percent,
     )
+
+    apenas_exec = args.apenas
+    force_exec = args.force
+
+    if args.auditar_parametros or args.reprocessar_divergentes:
+        audit_summary = auditar_parametros_reencode(
+            dir_entrada=args.dir_entrada,
+            dir_saida=args.dir_saida,
+            dir_checkpoint=args.dir_checkpoint,
+            config=config,
+            apenas=args.apenas,
+            logger=logger,
+        )
+        relatorio_auditoria = formatar_relatorio_auditoria(
+            audit_summary,
+            direcao_filtro=args.auditar_direcao,
+        )
+        for linha in relatorio_auditoria.splitlines():
+            logger.info("%s", linha)
+
+        nomes_reprocessaveis = audit_summary.nomes_reprocessaveis(args.auditar_direcao)
+        if not args.reprocessar_divergentes:
+            if nomes_reprocessaveis:
+                logger.info(
+                    "Dica: %d anime(s) divergente(s) podem ser reanalisados a partir de '%s'. "
+                    "Use --reprocessar-divergentes (ou REPROCESSAR_DIVERGENTES = True no Colab) para refazê-los.",
+                    len(nomes_reprocessaveis),
+                    args.dir_entrada,
+                )
+            return 0
+
+        if not nomes_reprocessaveis:
+            logger.info(
+                "Nenhum anime divergente com .tar.gpg original disponível para reprocessar (filtro: %s).",
+                args.auditar_direcao,
+            )
+            return 0
+
+        logger.info(
+            "Iniciando reprocessamento de %d anime(s) divergente(s) com --force (filtro: %s)...",
+            len(nomes_reprocessaveis),
+            args.auditar_direcao,
+        )
+        apenas_exec = nomes_reprocessaveis
+        force_exec = True
+
+    passphrase: str | None = None
+    try:
+        passphrase = get_passphrase(env_var=args.env_var, env_file=args.env)
+    except EnvError as exc:
+        if args.dry_run:
+            logger.warning("Aviso (dry-run): %s", exc)
+        else:
+            logger.error("Erro de credencial: %s", exc)
+            return 1
 
     sys_info = coletar_info_sistema(args.dir_trabalho, args.dir_saida)
     ram_txt = (
@@ -355,8 +430,8 @@ def run_cli(
             dir_trabalho=args.dir_trabalho,
             passphrase=passphrase,
             config=config,
-            apenas=args.apenas,
-            force=args.force,
+            apenas=apenas_exec,
+            force=force_exec,
             dry_run=args.dry_run,
             logger=logger,
             **kwargs,
