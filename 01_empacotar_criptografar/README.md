@@ -1,6 +1,6 @@
 # Módulo 01 — Empacotar e Criptografar
 
-Lê um arquivo JSON com caminhos de pastas de animes, empacota cada pasta em `.tar` puro (sem compressão) em streaming direto para `gpg` simétrico (`AES-256`, compressão interna desligada `-z 0`), calcula SHA-256 e MD5 em passagem única e grava atomicamente na pasta de entrada do Módulo 02 (`02_upload_google_drive/entrada` por padrão).
+Lê um arquivo JSON com caminhos de **pastas ou arquivos únicos** de animes (ex.: filmes `.mkv` soltos), empacota cada item em `.tar` puro (sem compressão) em streaming direto para `gpg` simétrico (`AES-256`, compressão interna desligada `-z 0`), calcula SHA-256 e MD5 em passagem única e grava atomicamente na pasta de entrada do Módulo 02 (`02_upload_google_drive/entrada` por padrão).
 
 ## Formato do JSON (`config/pastas.json`)
 
@@ -9,13 +9,14 @@ Lê um arquivo JSON com caminhos de pastas de animes, empacota cada pasta em `.t
   "pasta_saida": "02_upload_google_drive/entrada",
   "pastas": [
     "/mnt/hd/animes/Frieren",
-    "/mnt/hd/animes/Monster"
+    "/mnt/hd/animes/Monster",
+    "/mnt/hd/filmes/Kimi no Na wa [BD 1080p].mkv"
   ]
 }
 ```
 
 - `pasta_saida` *(opcional)*: caminho absoluto ou relativo à raiz do repositório. Se omitido ou vazio, usa `02_upload_google_drive/entrada`.
-- `pastas`: lista direta de caminhos de pastas. Cada caminho gera 1 arquivo `.tar.gpg` + 1 arquivo `.meta.json`.
+- `pastas`: lista direta de caminhos de pastas **ou arquivos únicos**. Cada caminho gera 1 arquivo `.tar.gpg` + 1 arquivo `.meta.json` (para arquivos únicos, o nome do `.tar.gpg` usa o nome sem extensão, ex.: `Kimi no Na wa [BD 1080p].tar.gpg`).
 
 ## Arquivos Gerados na Saída
 

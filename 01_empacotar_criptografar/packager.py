@@ -1,4 +1,4 @@
-"""Pipeline do Módulo 1: empacota pastas em .tar puro e criptografa via GPG em streaming."""
+"""Pipeline do Módulo 1: empacota pastas ou arquivos únicos em .tar puro e criptografa via GPG em streaming."""
 
 from __future__ import annotations
 
@@ -106,11 +106,25 @@ def _suporta_tar_sort_name() -> bool:
         return False
 
 
-def _calcular_estatisticas_pasta(pasta: Path) -> tuple[int, int]:
-    """Calcula tamanho total em bytes e contagem de arquivos/symlinks da pasta."""
+def _nome_base_candidato(origem: Path) -> str:
+    """Retorna o nome-base padrão para saída (.stem para arquivo único, .name para pasta)."""
+    if origem.is_file() and origem.stem:
+        return origem.stem
+    return origem.name
+
+
+def _calcular_estatisticas_origem(origem: Path) -> tuple[int, int]:
+    """Calcula tamanho total em bytes e contagem de arquivos da pasta ou arquivo único."""
+    if origem.is_file():
+        try:
+            stat_info = origem.lstat()
+        except OSError as exc:
+            raise OSError(f"Não foi possível ler '{origem}': {exc}") from exc
+        return stat_info.st_size, 1
+
     tamanho_total = 0
     total_arquivos = 0
-    for root, _dirs, files in os.walk(pasta):
+    for root, _dirs, files in os.walk(origem):
         root_path = Path(root)
         for filename in files:
             file_path = root_path / filename
@@ -121,6 +135,11 @@ def _calcular_estatisticas_pasta(pasta: Path) -> tuple[int, int]:
             tamanho_total += stat_info.st_size
             total_arquivos += 1
     return tamanho_total, total_arquivos
+
+
+def _calcular_estatisticas_pasta(pasta: Path) -> tuple[int, int]:
+    """Alias retrocompatível para _calcular_estatisticas_origem."""
+    return _calcular_estatisticas_origem(pasta)
 
 
 def _indexar_saida_existente(pasta_saida: Path) -> tuple[dict[str, str], set[str]]:
@@ -167,7 +186,7 @@ def _resolver_nome_saida(
     if origem_str in por_origem:
         return por_origem[origem_str], True
 
-    candidato = origem_canonica.name
+    candidato = _nome_base_candidato(origem_canonica)
     precisa_desambiguar = basename_counts[candidato] > 1 or candidato in nomes_ocupados
     if not precisa_desambiguar:
         return candidato, False
@@ -202,7 +221,8 @@ def _empacotar_e_criptografar_pasta(
     logger: logging.Logger,
 ) -> ItemResult:
     """Executa tar puro | gpg AES-256 em streaming, calcula SHA-256 e grava atomicamente."""
-    tamanho_original, total_arquivos = _calcular_estatisticas_pasta(origem)
+    eh_arquivo = origem.is_file()
+    tamanho_original, total_arquivos = _calcular_estatisticas_origem(origem)
 
     pasta_saida.mkdir(parents=True, exist_ok=True)
     staging_dir = pasta_saida / STAGING_DIR_NAME
@@ -237,6 +257,7 @@ def _empacotar_e_criptografar_pasta(
                 str(origem.parent),
                 "-cf",
                 "-",
+                "--",
                 origem.name,
             ]
         )
@@ -336,7 +357,8 @@ def _empacotar_e_criptografar_pasta(
         md5_hex = md5_hasher.hexdigest()
         metadata = {
             "versao_schema": META_SCHEMA_VERSION,
-            "nome_pasta": origem.name,
+            "tipo_origem": "arquivo" if eh_arquivo else "pasta",
+            "nome_pasta": _nome_base_candidato(origem),
             "arquivo_criptografado": final_gpg.name,
             "caminho_origem": str(origem),
             "tamanho_original_bytes": tamanho_original,
@@ -422,7 +444,7 @@ def executar_lote(
         vistos.add(chave)
         caminhos_unicos.append(canonico)
 
-    basename_counts = Counter(p.name for p in caminhos_unicos if p.name)
+    basename_counts = Counter(_nome_base_candidato(p) for p in caminhos_unicos if p.name)
     por_origem, nomes_ocupados = _indexar_saida_existente(pasta_saida)
 
     total = len(caminhos_unicos)
@@ -430,13 +452,13 @@ def executar_lote(
         prefixo = f"[{indice}/{total}]"
 
         if not origem.exists():
-            msg = f"Pasta não encontrada: {origem}"
+            msg = f"Caminho não encontrado: {origem}"
             log.error("%s %s", prefixo, msg)
             summary.resultados.append(ItemResult(origem=origem, status=ItemStatus.ERRO, mensagem=msg))
             continue
 
-        if not origem.is_dir():
-            msg = f"O caminho informado não é uma pasta: {origem}"
+        if not (origem.is_dir() or origem.is_file()):
+            msg = f"O caminho informado não é uma pasta nem um arquivo regular: {origem}"
             log.error("%s %s", prefixo, msg)
             summary.resultados.append(ItemResult(origem=origem, status=ItemStatus.ERRO, mensagem=msg))
             continue
@@ -447,8 +469,14 @@ def executar_lote(
             summary.resultados.append(ItemResult(origem=origem, status=ItemStatus.ERRO, mensagem=msg))
             continue
 
-        if not os.access(origem, os.R_OK | os.X_OK):
+        if origem.is_dir() and not os.access(origem, os.R_OK | os.X_OK):
             msg = f"Sem permissão de leitura na pasta: {origem}"
+            log.error("%s %s", prefixo, msg)
+            summary.resultados.append(ItemResult(origem=origem, status=ItemStatus.ERRO, mensagem=msg))
+            continue
+
+        if origem.is_file() and not os.access(origem, os.R_OK):
+            msg = f"Sem permissão de leitura no arquivo: {origem}"
             log.error("%s %s", prefixo, msg)
             summary.resultados.append(ItemResult(origem=origem, status=ItemStatus.ERRO, mensagem=msg))
             continue

@@ -42,6 +42,7 @@ from param_audit import (  # noqa: E402
     serializar_parametros_config,
 )
 from reencoder import (  # noqa: E402
+    _identificar_pasta_raiz_extraida,
     _planejar_caminhos_saida,
     coletar_info_sistema,
     criptografar_arquivo_para_checkpoint,
@@ -465,6 +466,29 @@ class TestModulo03Unit(unittest.TestCase):
         self.assertIn("--auditar-parametros", all_source)
         self.assertIn("--reprocessar-divergentes", all_source)
         self.assertIn("--auditar-direcao", all_source)
+        self.assertIn('TIMEZONE = "America/Belem"', all_source)
+        self.assertIn("--timezone", all_source)
+
+    def test_configure_timezone_america_belem(self) -> None:
+        from datetime import datetime, timedelta
+        import time as _time
+        from shared.logging_utils import configure_timezone
+
+        tz_anterior = os.environ.get("TZ")
+        try:
+            aplicado = configure_timezone("America/Belem")
+            self.assertEqual(aplicado, "America/Belem")
+            offset = datetime.now().astimezone().utcoffset()
+            self.assertEqual(offset, timedelta(hours=-3))
+            self.assertIsNone(configure_timezone("Fuso/Inexistente"))
+            self.assertIsNone(configure_timezone("local"))
+        finally:
+            if tz_anterior is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = tz_anterior
+            if hasattr(_time, "tzset"):
+                _time.tzset()
 
     def test_estimativa_tempo_e_info_sistema(self) -> None:
         info = coletar_info_sistema(Path("/tmp"), Path("/tmp"))
@@ -498,6 +522,25 @@ class TestModulo03Unit(unittest.TestCase):
         self.assertEqual(plano[Path("S02/ep01.mp4")], Path("S02/ep01.mkv"))
         # Todos os caminhos de saída são distintos
         self.assertEqual(len({p.as_posix().lower() for p in plano.values()}), len(videos))
+
+    def test_identificar_pasta_raiz_extraida_com_arquivo_unico_e_mesmo_nome(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Caso 1: arquivo único com extensão (.mkv)
+            ext1 = root / "ext1"
+            ext1.mkdir()
+            (ext1 / "Filme.mkv").write_bytes(b"conteudo-mkv")
+            raiz1 = _identificar_pasta_raiz_extraida(ext1, fallback_name="Filme")
+            self.assertEqual(raiz1, ext1 / "Filme")
+            self.assertEqual((raiz1 / "Filme.mkv").read_bytes(), b"conteudo-mkv")
+
+            # Caso 2: arquivo único sem extensão cujo nome coincide com fallback_name
+            ext2 = root / "ext2"
+            ext2.mkdir()
+            (ext2 / "FilmeSemExt").write_bytes(b"conteudo-sem-ext")
+            raiz2 = _identificar_pasta_raiz_extraida(ext2, fallback_name="FilmeSemExt")
+            self.assertEqual(raiz2, ext2 / "FilmeSemExt")
+            self.assertEqual((raiz2 / "FilmeSemExt").read_bytes(), b"conteudo-sem-ext")
 
     def test_eta_ponderado_resolucoes_e_duracoes_mistas(self) -> None:
         # 10 eps de 24 min em 720p + 2 OVAs de 50 min em 1080p

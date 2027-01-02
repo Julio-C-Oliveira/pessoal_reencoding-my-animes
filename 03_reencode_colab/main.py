@@ -204,6 +204,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--timezone",
+        default="America/Belem",
+        help="Fuso horário IANA para logs e timestamps dos relatórios (padrão: America/Belem; use 'local' para manter o do sistema).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Simula a fila sem descriptografar, reencodar ou gravar arquivos.",
@@ -262,7 +267,7 @@ def run_cli(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    logger = setup_logging(verbose=args.verbose)
+    logger = setup_logging(verbose=args.verbose, timezone=args.timezone)
 
     if not (0 <= args.preset <= 13):
         logger.error("Preset SVT-AV1 inválido (%d). Use um inteiro entre 0 e 13.", args.preset)

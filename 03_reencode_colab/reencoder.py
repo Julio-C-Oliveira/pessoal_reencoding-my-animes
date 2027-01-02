@@ -776,12 +776,14 @@ def _identificar_pasta_raiz_extraida(extracao_dir: Path, fallback_name: str) -> 
     entries = [p for p in extracao_dir.iterdir() if not p.name.startswith(".")]
     if len(entries) == 1 and entries[0].is_dir():
         return entries[0]
-    # Caso o .tar contenha arquivos soltos na raiz, embrulha numa subpasta limpa.
-    embrulho = extracao_dir / fallback_name
-    embrulho.mkdir(exist_ok=True)
+    # Caso o .tar contenha arquivos soltos na raiz (ex.: arquivo único), embrulha numa subpasta limpa.
+    # Move primeiro para um staging temporário para evitar colisão caso algum arquivo tenha o mesmo nome que fallback_name.
+    embrulho_tmp = extracao_dir / f".wrap_{uuid.uuid4().hex[:8]}"
+    embrulho_tmp.mkdir(exist_ok=True)
     for item in entries:
-        if item != embrulho:
-            shutil.move(str(item), str(embrulho / item.name))
+        shutil.move(str(item), str(embrulho_tmp / item.name))
+    embrulho = extracao_dir / fallback_name
+    os.replace(embrulho_tmp, embrulho)
     return embrulho
 
 

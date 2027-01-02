@@ -97,9 +97,14 @@ def format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _calcular_tamanho_pasta(pasta: Path) -> int:
+def _calcular_tamanho_origem(origem: Path) -> int:
+    if origem.is_file():
+        try:
+            return origem.lstat().st_size
+        except OSError:
+            return 0
     total = 0
-    for root, _dirs, files in os.walk(pasta):
+    for root, _dirs, files in os.walk(origem):
         root_path = Path(root)
         for fname in files:
             try:
@@ -109,26 +114,29 @@ def _calcular_tamanho_pasta(pasta: Path) -> int:
     return total
 
 
-def _validar_pasta_segura_para_remocao(pasta: Path, repo_root: Path) -> tuple[bool, str]:
+def _validar_origem_segura_para_remocao(origem: Path, repo_root: Path) -> tuple[bool, str]:
     """Impede remoção acidental de caminhos críticos (/, $HOME, repositório ou symlink)."""
-    if pasta.is_symlink():
-        return False, f"Caminho de origem é um link simbólico (recusado por segurança): {pasta}"
+    if origem.is_symlink():
+        return False, f"Caminho de origem é um link simbólico (recusado por segurança): {origem}"
 
     try:
-        resolvido = pasta.resolve(strict=True)
+        resolvido = origem.resolve(strict=True)
     except OSError as exc:
-        return False, f"Não foi possível resolver caminho de origem '{pasta}': {exc}"
+        return False, f"Não foi possível resolver caminho de origem '{origem}': {exc}"
 
-    if not resolvido.is_dir():
-        return False, f"Caminho de origem não é uma pasta: {resolvido}"
+    if not (resolvido.is_dir() or resolvido.is_file()):
+        return False, f"Caminho de origem não é uma pasta nem arquivo regular: {resolvido}"
 
-    proibidos = {Path("/"), Path.home().resolve(), repo_root.resolve()}
+    repo_resolved = repo_root.resolve()
+    proibidos = {Path("/"), Path.home().resolve(), repo_resolved}
     if resolvido in proibidos:
         return False, f"Caminho protegido não pode ser removido: {resolvido}"
 
-    # Também impede apagar qualquer diretório-pai do próprio repositório.
-    if resolvido in repo_root.resolve().parents:
+    # Também impede apagar qualquer diretório-pai ou arquivo dentro do próprio repositório.
+    if resolvido in repo_resolved.parents:
         return False, f"Caminho é diretório-pai do repositório (recusado por segurança): {resolvido}"
+    if repo_resolved in resolvido.parents:
+        return False, f"Caminho está dentro do repositório (recusado por segurança): {resolvido}"
 
     return True, "OK"
 
@@ -258,7 +266,7 @@ def executar_limpeza(
         origem_existe = False
         origem_bytes = 0
         if origem_path is not None and origem_path.exists():
-            seguro, motivo_seg = _validar_pasta_segura_para_remocao(origem_path, repo_root=repo_root)
+            seguro, motivo_seg = _validar_origem_segura_para_remocao(origem_path, repo_root=repo_root)
             if not seguro:
                 log.error("%s ERRO DE SEGURANÇA em '%s': %s", prefixo, arquivo_tar, motivo_seg)
                 summary.resultados.append(
@@ -270,7 +278,7 @@ def executar_limpeza(
                 )
                 continue
             origem_existe = True
-            origem_bytes = _calcular_tamanho_pasta(origem_path)
+            origem_bytes = _calcular_tamanho_origem(origem_path)
 
         meta_local = (
             Path(entry["caminho_meta_local"])
@@ -352,7 +360,10 @@ def executar_limpeza(
                 liberado += c.tar_bytes_local
 
             if c.origem_existe and c.caminho_origem is not None and c.caminho_origem.exists():
-                shutil.rmtree(c.caminho_origem)
+                if c.caminho_origem.is_dir():
+                    shutil.rmtree(c.caminho_origem)
+                else:
+                    c.caminho_origem.unlink()
                 origem_removida = True
                 liberado += c.origem_bytes_local
 

@@ -405,6 +405,83 @@ class TestModulo01Pipeline(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertFalse((self.config_dir / "historico").exists())
 
+    def test_arquivo_unico_roundtrip_desambiguacao_e_idempotencia(self) -> None:
+        filmes_dir = self.root / "filmes"
+        filmes_dir.mkdir(parents=True)
+        conteudo_mkv = os.urandom(128 * 1024)
+        filme_mkv = filmes_dir / "Kimi no Na wa [BD 1080p].mkv"
+        filme_mkv.write_bytes(conteudo_mkv)
+
+        # 1) Empacota arquivo único: usa o stem no .tar.gpg e preserva o arquivo na raiz do .tar
+        self._escrever_config([filme_mkv])
+        rc = MODULO_01.run_cli(
+            [
+                "--config",
+                str(self.config_path),
+                "--env",
+                str(self.env_file),
+                "--manter-json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+        gpg_file = self.output_dir / "Kimi no Na wa [BD 1080p].tar.gpg"
+        meta_file = self.output_dir / "Kimi no Na wa [BD 1080p].meta.json"
+        self.assertTrue(gpg_file.is_file())
+        self.assertTrue(meta_file.is_file())
+
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        self.assertEqual(meta["tipo_origem"], "arquivo")
+        self.assertEqual(meta["nome_pasta"], "Kimi no Na wa [BD 1080p]")
+        self.assertEqual(meta["caminho_origem"], str(filme_mkv.resolve()))
+        self.assertEqual(meta["total_arquivos"], 1)
+        self.assertEqual(meta["tamanho_original_bytes"], len(conteudo_mkv))
+        self.assertEqual(meta["sha256_criptografado"], _sha256_file(gpg_file))
+        self.assertEqual(meta["md5_criptografado"], _md5_file(gpg_file))
+
+        # Roundtrip de descriptografia + extração
+        extract_dir = self.root / "extracao_arquivo_unico"
+        res = _decrypt_and_extract(gpg_file, extract_dir, self.passphrase)
+        self.assertEqual(res.returncode, 0, msg=res.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual((extract_dir / "Kimi no Na wa [BD 1080p].mkv").read_bytes(), conteudo_mkv)
+
+        # 2) Idempotência: repetir o mesmo arquivo único pula sem reempacotar
+        sha_antes = meta["sha256_criptografado"]
+        filme_mkv.write_bytes(b"alterado-depois")
+        rc_skip = MODULO_01.run_cli(
+            [
+                "--config",
+                str(self.config_path),
+                "--env",
+                str(self.env_file),
+                "--manter-json",
+            ]
+        )
+        self.assertEqual(rc_skip, 0)
+        self.assertEqual(
+            json.loads(meta_file.read_text(encoding="utf-8"))["sha256_criptografado"],
+            sha_antes,
+        )
+
+        # 3) Colisão de stem entre dois arquivos (Filme.mkv e Filme.mp4) no mesmo lote desambigua
+        arq_mkv = filmes_dir / "FilmeColisao.mkv"
+        arq_mp4 = filmes_dir / "FilmeColisao.mp4"
+        arq_mkv.write_bytes(b"video-mkv")
+        arq_mp4.write_bytes(b"video-mp4")
+        self._escrever_config([arq_mkv, arq_mp4])
+        rc_col = MODULO_01.run_cli(
+            [
+                "--config",
+                str(self.config_path),
+                "--env",
+                str(self.env_file),
+            ]
+        )
+        self.assertEqual(rc_col, 0)
+        colisao_tars = sorted(p.name for p in self.output_dir.glob("FilmeColisao*.tar.gpg"))
+        self.assertEqual(len(colisao_tars), 2)
+        self.assertTrue(all("__ " not in name and "__" in name for name in colisao_tars))
+
 
 if __name__ == "__main__":
     unittest.main()

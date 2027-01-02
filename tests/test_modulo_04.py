@@ -296,6 +296,68 @@ class TestModulo04Limpeza(unittest.TestCase):
         self.assertTrue(symlink_dir.is_symlink())
         self.assertTrue(tar_path.is_file())
 
+    def test_limpeza_arquivo_unico_remove_arquivo_e_registra_espaco(self) -> None:
+        filme_orig = self.animes_dir / "KimiNoNaWa.mkv"
+        conteudo_orig = b"filme-unico-original-1234567890"
+        filme_orig.write_bytes(conteudo_orig)
+
+        tar_bytes = b"tar-filme-unico"
+        tar_path = self.enviados_dir / "KimiNoNaWa.tar.gpg"
+        tar_path.write_bytes(tar_bytes)
+        md5_tar = hashlib.md5(tar_bytes).hexdigest()
+
+        meta_path = self.enviados_dir / "KimiNoNaWa.meta.json"
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "versao_schema": 1,
+                    "tipo_origem": "arquivo",
+                    "nome_pasta": "KimiNoNaWa",
+                    "arquivo_criptografado": tar_path.name,
+                    "caminho_origem": str(filme_orig),
+                    "tamanho_original_bytes": len(conteudo_orig),
+                    "tamanho_criptografado_bytes": len(tar_bytes),
+                    "sha256_criptografado": hashlib.sha256(tar_bytes).hexdigest(),
+                    "md5_criptografado": md5_tar,
+                    "upload_gdrive": {
+                        "drive_file_id": "drive_filme_1",
+                        "pasta_remota": "Animes/original",
+                        "md5_verificado": md5_tar,
+                        "enviado_em": "2027-01-01T16:00:00-03:00",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        fake_session = FakeVerifySession(
+            {
+                "drive_filme_1": {
+                    "id": "drive_filme_1",
+                    "name": "KimiNoNaWa.tar.gpg",
+                    "trashed": False,
+                    "size": str(len(tar_bytes)),
+                    "md5Checksum": md5_tar,
+                }
+            }
+        )
+
+        rc = MODULO_04.run_cli(
+            self._base_args() + ["--executar", "--sim"],
+            client_factory=self._make_factory(fake_session),
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(filme_orig.exists())
+        self.assertFalse(tar_path.exists())
+        self.assertTrue((self.metas_arq_dir / "KimiNoNaWa.meta.json").is_file())
+
+        reg = UploadRegistry(self.registry_path)
+        item = reg.get("KimiNoNaWa.tar.gpg")
+        assert item is not None
+        self.assertEqual(item["status"], "limpo")
+        self.assertTrue(item["origem_removida"])
+        self.assertEqual(item["espaco_liberado_bytes"], len(conteudo_orig) + len(tar_bytes))
+
 
 if __name__ == "__main__":
     unittest.main()

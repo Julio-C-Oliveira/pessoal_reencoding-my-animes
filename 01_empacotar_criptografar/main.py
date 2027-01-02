@@ -24,7 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="01_empacotar_criptografar",
         description=(
-            "Lê uma lista de pastas de animes em um arquivo JSON, empacota cada pasta em "
+            "Lê uma lista de pastas ou arquivos únicos de animes em um arquivo JSON, empacota cada item em "
             ".tar puro (sem compressão), criptografa com GPG (AES-256) em streaming e salva "
             "na pasta de entrada do Módulo 02 (02_upload_google_drive/entrada) com metadados, SHA-256 e MD5."
         ),
@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Reempacota e sobrescreve pastas que já estejam prontas na pasta de saída.",
+        help="Reempacota e sobrescreve pastas ou arquivos que já estejam prontos na pasta de saída.",
     )
     parser.add_argument(
         "--dry-run",
@@ -97,7 +97,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     if not batch_config.pastas:
         logger.info(
-            "Nenhuma pasta listada em '%s'. Nada a fazer.",
+            "Nenhuma pasta ou arquivo listado em '%s'. Nada a fazer.",
             batch_config.config_path,
         )
         return 0
@@ -114,7 +114,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     logger.info("Arquivo de entrada : %s", batch_config.config_path)
     logger.info("Pasta de saída     : %s", batch_config.pasta_saida)
-    logger.info("Pastas no lote     : %d", len(batch_config.pastas))
+    logger.info("Itens no lote      : %d", len(batch_config.pastas))
 
     try:
         summary = executar_lote(
